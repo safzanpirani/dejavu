@@ -149,7 +149,7 @@ enum Change {
     /// Sync: a new passage that looks like a credential is stored without text.
     WithholdNew,
     /// Sync: a kept passage whose title now looks like a credential loses
-    /// its text and vector. Its guard is `status != <withheld>`: every other status.
+    /// its text and vector.
     Withhold,
     /// Sync: a withheld passage whose title is clean again gets its text back.
     Unwithhold,
@@ -189,49 +189,75 @@ impl Change {
     ];
 
     /// The transition table: the statuses a row may have for this change to
-    /// move it (none: the change inserts the row), and the status it leaves.
+    /// move it, and the status it leaves.
     ///
-    /// | change      | from                                     | to        |
-    /// |-------------|------------------------------------------|-----------|
-    /// | Queue       | (new row)                                | pending   |
-    /// | WithholdNew | (new row)                                | withheld  |
-    /// | Withhold    | pending, submitted, done, failed, retry  | withheld  |
-    /// | Unwithhold  | withheld                                 | pending   |
-    /// | Submit      | pending                                  | submitted |
-    /// | Collect     | pending, retry, submitted                | done      |
-    /// | Fail        | pending, retry                           | failed    |
-    /// | Release     | submitted                                | retry     |
-    /// | Cancel      | submitted                                | pending   |
-    /// | Invalidate  | done, failed                             | pending   |
-    /// | RetryFailed | failed                                   | pending   |
-    const fn rule(self) -> (&'static [ChunkStatus], ChunkStatus) {
+    /// | change      | from                      | to        |
+    /// |-------------|---------------------------|-----------|
+    /// | Queue       | (new row)                 | pending   |
+    /// | WithholdNew | (new row)                 | withheld  |
+    /// | Withhold    | any status but withheld   | withheld  |
+    /// | Unwithhold  | withheld                  | pending   |
+    /// | Submit      | pending                   | submitted |
+    /// | Collect     | pending, retry, submitted | done      |
+    /// | Fail        | pending, retry            | failed    |
+    /// | Release     | submitted                 | retry     |
+    /// | Cancel      | submitted                 | pending   |
+    /// | Invalidate  | done, failed              | pending   |
+    /// | RetryFailed | failed                    | pending   |
+    const fn rule(self) -> (Guard, ChunkStatus) {
         use ChunkStatus::{Done, Failed, Pending, Retry, Submitted, Withheld};
         match self {
-            Self::Queue => (&[], Pending),
-            Self::WithholdNew => (&[], Withheld),
-            Self::Withhold => (&[Pending, Submitted, Done, Failed, Retry], Withheld),
-            Self::Unwithhold => (&[Withheld], Pending),
-            Self::Submit => (&[Pending], Submitted),
-            Self::Collect => (&[Pending, Retry, Submitted], Done),
-            Self::Fail => (&[Pending, Retry], Failed),
-            Self::Release => (&[Submitted], Retry),
-            Self::Cancel => (&[Submitted], Pending),
-            Self::Invalidate => (&[Done, Failed], Pending),
-            Self::RetryFailed => (&[Failed], Pending),
+            Self::Queue => (Guard::New, Pending),
+            Self::WithholdNew => (Guard::New, Withheld),
+            Self::Withhold => (Guard::Not(Withheld), Withheld),
+            Self::Unwithhold => (Guard::In(&[Withheld]), Pending),
+            Self::Submit => (Guard::In(&[Pending]), Submitted),
+            Self::Collect => (Guard::In(&[Pending, Retry, Submitted]), Done),
+            Self::Fail => (Guard::In(&[Pending, Retry]), Failed),
+            Self::Release => (Guard::In(&[Submitted]), Retry),
+            Self::Cancel => (Guard::In(&[Submitted]), Pending),
+            Self::Invalidate => (Guard::In(&[Done, Failed]), Pending),
+            Self::RetryFailed => (Guard::In(&[Failed]), Pending),
         }
     }
 
-    const fn guard(self) -> &'static [ChunkStatus] {
+    const fn guard(self) -> Guard {
         self.rule().0
     }
 
     const fn target(self) -> ChunkStatus {
         self.rule().1
     }
+}
 
-    /// The guard as SQL literals for `status IN (…)`.
-    fn guard_sql(self) -> String {
-        sql_list(self.guard())
+/// The statuses a row may have for a [`Change`] to move it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Guard {
+    /// No stored row: the change inserts it.
+    New,
+    /// One of these statuses.
+    In(&'static [ChunkStatus]),
+    /// Any status but this one, a status this version does not know included.
+    Not(ChunkStatus),
+}
+
+impl Guard {
+    /// The guard as an SQL condition on `column`. A new row has no status
+    /// yet, so [`Guard::New`] matches no stored row.
+    fn sql(self, column: &str) -> String {
+        match self {
+            Self::New => format!("{column} IS NULL"),
+            Self::In(statuses) => format!("{column} IN ({})", sql_list(statuses)),
+            Self::Not(status) => format!("{column} != {}", status.sql()),
+        }
+    }
+
+    fn allows(self, status: ChunkStatus) -> bool {
+        match self {
+            Self::New => false,
+            Self::In(statuses) => statuses.contains(&status),
+            Self::Not(excluded) => status != excluded,
+        }
     }
 }
 
@@ -852,8 +878,9 @@ fn sync_root(
                             &format!(
                                 "UPDATE memory_chunks SET chunk_no = ?, title = '', text = '', status = {to},
                                  vec = NULL, model = NULL, dims = NULL, batch_id = NULL, batch_pos = NULL,
-                                 updated_at = ? WHERE id = ? AND status != {to}",
-                                to = Change::Withhold.target().sql()
+                                 updated_at = ? WHERE id = ? AND {guard}",
+                                to = Change::Withhold.target().sql(),
+                                guard = Change::Withhold.guard().sql("status")
                             ),
                             params![number as i64, now_ms, id],
                         )
@@ -867,11 +894,11 @@ fn sync_root(
                         .execute(
                             &format!(
                                 "UPDATE memory_chunks SET chunk_no = ?, title = ?,
-                                 text = CASE WHEN status IN ({from}) THEN ? ELSE text END,
-                                 updated_at = CASE WHEN status IN ({from}) THEN ? ELSE updated_at END,
-                                 status = CASE WHEN status IN ({from}) THEN {to} ELSE status END
+                                 text = CASE WHEN {guard} THEN ? ELSE text END,
+                                 updated_at = CASE WHEN {guard} THEN ? ELSE updated_at END,
+                                 status = CASE WHEN {guard} THEN {to} ELSE status END
                                  WHERE id = ?",
-                                from = Change::Unwithhold.guard_sql(),
+                                guard = Change::Unwithhold.guard().sql("status"),
                                 to = Change::Unwithhold.target().sql()
                             ),
                             params![number as i64, chunk.title, chunk.text, now_ms, id],
@@ -952,7 +979,7 @@ fn store_vector(
 ) -> Result<bool, String> {
     let change = Change::Collect;
     debug_assert!(
-        change.guard().contains(&row.status),
+        change.guard().allows(row.status),
         "{change:?} from {:?}",
         row.status
     );
@@ -1088,7 +1115,7 @@ fn rows_with_status(
 fn mark_failed(database: &Connection, row: &RowKey, embedder: &dyn Embedder) -> Result<(), String> {
     let change = Change::Fail;
     debug_assert!(
-        change.guard().contains(&row.status),
+        change.guard().allows(row.status),
         "{change:?} from {:?}",
         row.status
     );
@@ -1271,8 +1298,8 @@ fn release_batch(database: &Connection, batch: &str, change: Change) -> Result<(
         .execute(
             &format!(
                 "UPDATE memory_chunks SET status = ?, batch_id = NULL, batch_pos = NULL
-                 WHERE batch_id = ? AND status IN ({})",
-                change.guard_sql()
+                 WHERE batch_id = ? AND {}",
+                change.guard().sql("status")
             ),
             params![change.target(), batch],
         )
@@ -1306,11 +1333,13 @@ fn wall_ms() -> i64 {
 
 /// The advance lease, stored as `<expiry ms>:<pid>` (the format dejavu 0.7.1
 /// writes). Wall-clock time, not `AdvanceOptions::now_ms`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Lease {
     expires_ms: i64,
-    /// `None` when the stored holder is not a process id.
-    pid: Option<u32>,
+    /// The text after the first `:` (all of it without one), compared as
+    /// text for ownership, as 0.7.1 did, and read as a pid only to probe
+    /// whether its process is gone.
+    holder: String,
 }
 
 /// Who holds the advance lease, seen from this process.
@@ -1330,22 +1359,47 @@ enum Holder {
     Expired,
 }
 
+/// The integer SQLite's `CAST(text AS INTEGER)` reads, which is how 0.7.1
+/// read the lease expiry: leading spaces, an optional sign and the digits
+/// after it, the rest ignored, clamped to `i64`; 0 without digits.
+fn sqlite_integer(text: &str) -> i64 {
+    let text = text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    digits
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .fold(0i64, |value, digit| {
+            let digit = i64::from(digit - b'0');
+            if negative {
+                value.saturating_mul(10).saturating_sub(digit)
+            } else {
+                value.saturating_mul(10).saturating_add(digit)
+            }
+        })
+}
+
 impl Lease {
     /// A lease for this process, from `now` for [`LEASE_MS`].
     fn mine(now: i64) -> Self {
         Self {
             expires_ms: now + LEASE_MS,
-            pid: Some(std::process::id()),
+            holder: std::process::id().to_string(),
         }
     }
 
-    /// Reads a stored lease. An expiry that is not a number reads as 0, so
-    /// such a lease counts as expired.
+    /// Reads a stored lease as 0.7.1's SQL did. An expiry with no leading
+    /// number reads as 0, so such a lease counts as expired.
     fn parse(value: &str) -> Self {
-        let (expiry, pid) = value.split_once(':').unwrap_or((value, ""));
         Self {
-            expires_ms: expiry.parse().unwrap_or(0),
-            pid: pid.parse().ok(),
+            expires_ms: sqlite_integer(value),
+            holder: value
+                .split_once(':')
+                .map_or(value, |(_, holder)| holder)
+                .to_string(),
         }
     }
 
@@ -1357,11 +1411,11 @@ impl Lease {
             return Holder::Free;
         };
         let lapsed = lease.expires_ms < now;
-        if lease.pid == Some(std::process::id()) {
+        if lease.holder == std::process::id().to_string() {
             Holder::Mine { lapsed }
         } else if lapsed {
             Holder::Expired
-        } else if lease.pid.is_some_and(process_gone) {
+        } else if lease.holder.parse::<u32>().is_ok_and(process_gone) {
             Holder::HeldByDeadProcess
         } else {
             Holder::Held
@@ -1371,11 +1425,7 @@ impl Lease {
 
 impl std::fmt::Display for Lease {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}:", self.expires_ms)?;
-        match self.pid {
-            Some(pid) => write!(formatter, "{pid}"),
-            None => Ok(()),
-        }
+        write!(formatter, "{}:{}", self.expires_ms, self.holder)
     }
 }
 
@@ -1502,9 +1552,9 @@ fn invalidate(database: &Connection, embedder: &dyn Embedder) -> Result<(), Stri
         .execute(
             &format!(
                 "UPDATE memory_chunks SET status = {}, vec = NULL, model = NULL, dims = NULL
-                 WHERE status IN ({}) AND (model IS NOT ? OR dims IS NOT ?)",
+                 WHERE {} AND (model IS NOT ? OR dims IS NOT ?)",
                 Change::Invalidate.target().sql(),
-                Change::Invalidate.guard_sql()
+                Change::Invalidate.guard().sql("status")
             ),
             params![model, dims],
         )
@@ -1648,9 +1698,9 @@ fn advance_leased(
     let pending = rows_with_status(database, &[ChunkStatus::Pending], options)?;
     let submit = format!(
         "UPDATE memory_chunks SET status = {}, batch_id = ?, batch_pos = ?
-         WHERE id = ? AND path = ? AND content_sha = ? AND status IN ({})",
+         WHERE id = ? AND path = ? AND content_sha = ? AND {}",
         Change::Submit.target().sql(),
-        Change::Submit.guard_sql()
+        Change::Submit.guard().sql("status")
     );
     let mut start = 0;
     while start < pending.len() {
@@ -1732,9 +1782,9 @@ pub fn requeue_failed(database: &Connection) -> Result<usize, String> {
         .execute(
             &format!(
                 "UPDATE memory_chunks SET status = {}, model = NULL, dims = NULL
-                 WHERE status IN ({})",
+                 WHERE {}",
                 Change::RetryFailed.target().sql(),
-                Change::RetryFailed.guard_sql()
+                Change::RetryFailed.guard().sql("status")
             ),
             [],
         )
@@ -2304,36 +2354,30 @@ mod tests {
     /// checks the transitions the code makes against the table.
     fn open(dir: &TempDir) -> Connection {
         let database = open_unchecked(dir);
-        database
-            .execute_batch(
-                "CREATE TEMP TABLE chunk_transitions (from_status TEXT, to_status TEXT NOT NULL);
-                 CREATE TEMP TRIGGER chunk_insert_checked BEFORE INSERT ON memory_chunks
-                 WHEN NOT EXISTS (SELECT 1 FROM chunk_transitions
-                                  WHERE from_status IS NULL AND to_status = new.status)
-                 BEGIN SELECT RAISE(ABORT, 'no transition inserts a chunk with this status'); END;
-                 CREATE TEMP TRIGGER chunk_update_checked BEFORE UPDATE OF status ON memory_chunks
-                 WHEN old.status IS NOT new.status
-                  AND NOT EXISTS (SELECT 1 FROM chunk_transitions
-                                  WHERE from_status = old.status AND to_status = new.status)
-                 BEGIN SELECT RAISE(ABORT, 'chunk status change not in the transition table'); END;",
-            )
-            .unwrap();
+        let mut inserts = Vec::new();
+        let mut moves = Vec::new();
         for change in Change::ALL {
-            let (from, to) = change.rule();
-            let from: Vec<Option<ChunkStatus>> = if from.is_empty() {
-                vec![None]
-            } else {
-                from.iter().copied().map(Some).collect()
-            };
-            for from in from {
-                database
-                    .execute(
-                        "INSERT INTO chunk_transitions VALUES (?, ?)",
-                        params![from, to],
-                    )
-                    .unwrap();
+            let to = change.target().sql();
+            match change.guard() {
+                Guard::New => inserts.push(format!("new.status = {to}")),
+                guard => moves.push(format!(
+                    "(new.status = {to} AND {})",
+                    guard.sql("old.status")
+                )),
             }
         }
+        database
+            .execute_batch(&format!(
+                "CREATE TEMP TRIGGER chunk_insert_checked BEFORE INSERT ON memory_chunks
+                 WHEN NOT ({})
+                 BEGIN SELECT RAISE(ABORT, 'no transition inserts a chunk with this status'); END;
+                 CREATE TEMP TRIGGER chunk_update_checked BEFORE UPDATE OF status ON memory_chunks
+                 WHEN old.status IS NOT new.status AND NOT ({})
+                 BEGIN SELECT RAISE(ABORT, 'chunk status change not in the transition table'); END;",
+                inserts.join(" OR "),
+                moves.join(" OR ")
+            ))
+            .unwrap();
         database
     }
 
@@ -2367,23 +2411,34 @@ mod tests {
             [],
         );
         assert!(refused.is_err());
+        // Any status but withheld may be withheld, one this version does not know included.
+        open_unchecked(&dir)
+            .execute("UPDATE memory_chunks SET status = 'queued'", [])
+            .unwrap();
+        database
+            .execute(
+                &format!(
+                    "UPDATE memory_chunks SET status = {}",
+                    ChunkStatus::Withheld.sql()
+                ),
+                [],
+            )
+            .unwrap();
     }
 
     #[test]
-    fn chunk_statuses_read_back_and_the_withhold_guard_is_every_other_status() {
+    fn chunk_statuses_read_back_and_no_change_starts_where_it_ends() {
         for status in ChunkStatus::ALL {
             assert_eq!(status.as_str().parse::<ChunkStatus>(), Ok(status));
         }
         assert!("queued".parse::<ChunkStatus>().is_err());
-        // The withhold statement guards with `status != <withheld>`.
-        let others: Vec<ChunkStatus> = ChunkStatus::ALL
-            .into_iter()
-            .filter(|status| *status != Change::Withhold.target())
-            .collect();
-        assert_eq!(Change::Withhold.guard(), others);
         for change in Change::ALL {
-            assert!(!change.guard().contains(&change.target()), "{change:?}");
+            assert!(!change.guard().allows(change.target()), "{change:?}");
         }
+        assert_eq!(
+            Change::Withhold.guard().sql("status"),
+            format!("status != {}", ChunkStatus::Withheld.sql())
+        );
     }
 
     static NO_RULES: std::sync::LazyLock<Rules> = std::sync::LazyLock::new(Rules::default);
@@ -3010,7 +3065,7 @@ mod tests {
             Lease::parse("123:other"),
             Lease {
                 expires_ms: 123,
-                pid: None
+                holder: "other".into()
             }
         );
         assert_eq!(Lease::parse("unreadable").expires_ms, 0);
@@ -3032,6 +3087,15 @@ mod tests {
             Lease::holder(Some(&at(now + 1, "other")), now),
             Holder::Held
         );
+        // Ownership is the holder text itself: another spelling of this
+        // process's id is another holder, whose (live) process is probed.
+        for spelling in [format!("+{me}"), format!("0{me}")] {
+            let lease = at(now + 60_000, &spelling);
+            assert_eq!(Lease::holder(Some(&lease), now), Holder::Held, "{lease}");
+            meta_set(&database, LEASE_KEY, &lease).unwrap();
+            assert!(!take_lease(&database).unwrap(), "{lease}");
+            assert_eq!(meta_get(&database, LEASE_KEY).unwrap(), Some(lease));
+        }
 
         // A lease another process wrote after this one read it is left alone.
         meta_set(&database, LEASE_KEY, &at(now - 1, "other")).unwrap();
@@ -3046,6 +3110,45 @@ mod tests {
             meta_get(&database, LEASE_KEY).unwrap(),
             Some(mine.to_string())
         );
+    }
+
+    #[test]
+    fn a_lease_expiry_reads_as_sqlite_cast_read_it_in_0_7_1() {
+        // A future expiry with text after it and no pid is still held.
+        let dir = TempDir::new("dejavu-embed-").unwrap();
+        let database = open(&dir);
+        let lease = "9999999999999ms";
+        meta_set(&database, LEASE_KEY, lease).unwrap();
+        assert_eq!(Lease::holder(Some(lease), wall_ms()), Holder::Held);
+        assert!(!take_lease(&database).unwrap());
+        assert_eq!(
+            meta_get(&database, LEASE_KEY).unwrap().as_deref(),
+            Some(lease)
+        );
+
+        let sqlite = Connection::open_in_memory().unwrap();
+        for text in [
+            "1764400000000:123",
+            "9999999999999ms",
+            "  42:x",
+            "\t-7:x",
+            "\x0b5",
+            "\u{a0}5",
+            "+15",
+            "-",
+            "",
+            "abc",
+            "12abc",
+            "1.9e3",
+            "0x10",
+            "99999999999999999999999",
+            "-99999999999999999999999",
+        ] {
+            let cast: i64 = sqlite
+                .query_row("SELECT CAST(?1 AS INTEGER)", [text], |row| row.get(0))
+                .unwrap();
+            assert_eq!(sqlite_integer(text), cast, "{text:?}");
+        }
     }
 
     #[test]
