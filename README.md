@@ -1,18 +1,16 @@
 # dejavu
 
-Agents lose useful context when work moves between Claude Code, Codex, Pi, omp, OpenCode, Droid, OpenClaw, Hermes, and agy. `dejavu` gives them one local command for finding earlier sessions and project memories.
+dejavu searches the history of your coding agents. Claude Code, Codex, Pi, omp, OpenCode, Droid, OpenClaw, Hermes and agy each keep their sessions in their own place and format. One `dejavu` command searches all of them, so you can find what you decided last week, the command that fixed a build, an error you have seen before, or where you left off yesterday.
 
-`dejavu` is agent-first. An agent can search past sessions, inspect the relevant conversation, and recover decisions, commands, errors, and file changes. The agent can then verify that historical context against the current workspace. Humans can run the same commands from a terminal.
+It is built for agents first. An agent in a new session can find the earlier one, read the part that matters, and check it against the code as it is now. You can run the same commands in a terminal.
 
-Search and transcript parsing stay on your machine. The optional `dejavu query` command sends selected conversation context through Codex exec to `gpt-6-luna` with medium reasoning by default. Search results can contain credentials or personal data that appeared in a transcript. Agents should treat the output as private.
+dejavu also searches agent memory: Claude Code's memory files and the pages of [wiki-memory](https://github.com/safzanpirani/wiki-memory), a long-term memory for agents by the same author. With an embeddings key it finds those pages by meaning as well as by keyword. wiki-memory writes the pages and dejavu searches them; [Search agent memory](#search-agent-memory) shows how they fit together.
 
-Dejavu maintains an incremental SQLite full-text index under `~/.cache/dejavu/`. Before each search it parses only the appended tail of changed JSONL transcripts and pulls new or updated OpenCode messages by cursor. A typical refresh takes well under a second.
+Everything runs on your machine. dejavu keeps a SQLite index in `~/.cache/dejavu/` and brings it up to date before each search by reading only what changed since the last one, which usually takes well under a second. Three commands send data elsewhere, and only when you run them: `dejavu query` sends one session to a model (Codex with `gpt-6-luna` by default), `dejavu recall` sends the opening prompts and matching excerpts of candidate sessions to TypeSafe's Jev model, and `dejavu memory search` sends passages to an embeddings API once you store a key. Search results can contain passwords or personal data that appeared in a session, so treat the output as private.
 
 ## Quick start
 
-Dejavu is a single native binary. It needs no Bun, Node, or other runtime to run.
-
-Install from npm:
+dejavu is one native binary, with no Bun, Node or other runtime to install. Get it from npm:
 
 ```bash
 npm install -g @safzanpirani/dejavu
@@ -20,9 +18,9 @@ npm install -g @safzanpirani/dejavu
 bun add -g @safzanpirani/dejavu
 ```
 
-The package downloads the checksum-verified binary for your platform from the matching GitHub release. Bun skips install scripts for untrusted packages, so the first `dejavu` run fetches the binary instead. If no verified binary is available for your platform, the launcher reports it and exits.
+The package downloads the binary for your platform from the matching GitHub release and checks its checksum. Bun skips install scripts for untrusted packages, so with Bun the first `dejavu` run downloads the binary instead. On a platform with no verified binary, the launcher says so and exits.
 
-Or download the binary for your platform from the [latest release](https://github.com/safzanpirani/dejavu/releases/latest) and put it on your `PATH`:
+You can also download a binary from the [latest release](https://github.com/safzanpirani/dejavu/releases/latest) and put it on your `PATH`:
 
 ```bash
 curl -fsSL -o ~/.local/bin/dejavu https://github.com/safzanpirani/dejavu/releases/latest/download/dejavu-darwin-arm64
@@ -30,47 +28,38 @@ chmod +x ~/.local/bin/dejavu
 ln -sf dejavu ~/.local/bin/deja
 ```
 
-Releases ship `dejavu-darwin-arm64`, `dejavu-darwin-x64`, `dejavu-linux-x64`, `dejavu-linux-arm64`, and `dejavu-windows-x64.exe`, with SHA-256 sums in `checksums.txt`.
+Releases include `dejavu-darwin-arm64`, `dejavu-darwin-x64`, `dejavu-linux-x64`, `dejavu-linux-arm64` and `dejavu-windows-x64.exe`, with SHA-256 sums in `checksums.txt`.
 
-To run from source instead, install [Rust](https://rustup.rs/) 1.88 or newer and clone the repository. Build the binary with Cargo, or build and install it with the script:
-
-```bash
-cargo build --release
-./target/release/dejavu --help
-
-scripts/install-local.sh
-```
-
-The script builds the release binary and installs `dejavu` and the `deja` link in `~/.local/bin`. Set `DEST` to install somewhere else.
-
-`dejavu` is the primary command. The package also installs `deja` as a compatibility alias for existing scripts and agent instructions.
-
-Search every detected agent store:
+To build from source, install [Rust](https://rustup.rs/) 1.88 or newer, clone the repository, and run one of these:
 
 ```bash
-dejavu 'Cannot find module'
-dejavu find deployment timeout --since 2w
-dejavu show '<locator from search results>' --around timeout
-dejavu transcript '<locator from search results>'
-dejavu scrub '<locator from search results>' --drop 12 --pattern secret-host
-dejavu memory search 'deployment boundary'
+cargo build --release      # the binary lands in ./target/release/dejavu
+scripts/install-local.sh   # builds it and installs dejavu and deja in ~/.local/bin; DEST picks another folder
 ```
 
-Ask a model to summarize one selected session:
+`deja` is an older name for the same command, kept so existing scripts and agent instructions still work.
+
+### First commands
 
 ```bash
-dejavu query '<locator from search results>' 'What did we decide?'
+dejavu 'Cannot find module'                                     # an exact phrase, in every agent's history
+dejavu find deployment timeout --since 2w                       # sessions that mention all of these words
+dejavu show '<locator from search results>' --around timeout    # the part of a session around a word
+dejavu transcript '<locator from search results>'               # a whole session, turn by turn
+dejavu query '<locator from search results>' 'What did we decide?'   # ask a model about one session
+dejavu scrub '<locator from search results>' --drop 12 --pattern secret-host   # redact a session in place
+dejavu memory search 'deployment boundary'                      # agent memory and wiki pages
 ```
 
-`show`, `transcript`, `query`, and `profile` also accept a bare session ID in place of a locator; it resolves through the index to that session's own transcript (never a Claude subagent transcript stored under it).
+Each result names the session it came from with a locator: a file path, or a URL for agents that keep sessions in a database. `show`, `transcript`, `query` and `profile` also accept a bare session ID. It resolves through the index to that session's own transcript, never a Claude subagent transcript stored under it.
 
-Each `search`, `find`, `recall`, and `last` result also carries an `address`: `dejavu://<harness>/<id>`, for example `dejavu://claude/2d695265-2734-49cd-be54-3ac3d6480ce9`. An address works wherever a locator does and stays the same when the transcript file moves, so cite it in notes and commit messages. `<harness>` is the source name. A transcript stored under a session, such as a subagent's, adds its path without `.jsonl` (`dejavu://claude/<id>/subagents/agent-1`). `transcript` starts at event N for an address that ends in `#event-N`. A result whose path holds no session id has no address.
+Results from `search`, `find`, `recall` and `last` also carry an address, such as `dejavu://claude/2d695265-2734-49cd-be54-3ac3d6480ce9`. An address names a session by its agent and ID, so it keeps working when the transcript file moves. Use it in notes and commit messages; it works anywhere a locator does. A transcript stored under a session, such as a subagent's, adds its path without `.jsonl` (`dejavu://claude/<id>/subagents/agent-1`). An address that ends in `#event-N` makes `transcript` start at event N. A result whose path holds no session ID has no address.
 
-The default `dejavu query` harness requires an installed, authenticated `codex` binary with access to `gpt-6-luna`. Select `--harness ruddr` to use an installed Ruddr and its provider authentication. Plain search, `find`, `show`, and memory commands do not invoke a model. `memory search` calls an embeddings API only after you store a key for it (see [Search memory by meaning](#search-memory-by-meaning)). Explicit `--model provider/id` overrides retain the legacy HTTP/Pi transports.
+`dejavu query` needs the `codex` CLI, signed in with access to `gpt-6-luna`. `--harness ruddr` uses an installed Ruddr and its provider login instead, and `--model provider/id` keeps the older HTTP and Pi transports. `search`, `find`, `show` and the memory commands never call a chat model. `memory search` calls an embeddings API only after you store a key for it (see [Search memory by meaning](#search-memory-by-meaning)).
 
 ## What it reads
 
-`dejavu` detects these local stores:
+dejavu looks for each agent's history in its usual place:
 
 | Agent | Local data | Selected by |
 | --- | --- | --- |
@@ -84,7 +73,7 @@ The default `dejavu query` harness requires an installed, authenticated `codex` 
 | Hermes Agent | The `sessions` and `messages` tables of `~/.hermes/state.db` | `HERMES_HOME` → `$HERMES_HOME/state.db` |
 | agy (Antigravity CLI) | One JSONL step log per conversation at `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript_full.jsonl` (else `transcript.jsonl`); the project comes from `conversation_summaries.db`, else `history.jsonl` | Home directory only; agy reads no variable for it |
 
-Each variable is the one the agent itself honors; omp and agy have none. When it is set, Dejavu searches that store instead of the home-directory default, never both. Two people who share one Unix account with separate agent directories therefore search only their own history.
+The variable in the last column is the one the agent itself uses; omp and agy have none. When it is set, dejavu searches that location instead of the home-directory default, never both. Two people who share one Unix account with separate agent folders therefore each search only their own history.
 
 It also reads Claude Code Markdown memory under `~/.claude/projects/*/memory/`. Set `CLAUDE_CONFIG_DIR` or pass `--root` to use another Claude store.
 
@@ -222,9 +211,9 @@ dejavu memory show '<project or file selector>'
 
 Memory search stays separate from transcript search. Memory files contain curated facts instead of conversation turns. `memory search` reads every project's memory under the Claude projects root in one pass. Each word is a term, and a file must contain all of them. Files whose name, frontmatter `name`, or `description` contain the terms rank first. Each result carries the frontmatter `description` and `type`, so you can pick the right fact without opening the file. `-p` limits the search to projects whose key contains a substring, and `--type` keeps one frontmatter type (`user`, `feedback`, `project`, or `reference`).
 
-`memory search` and `memory embed` also read the agent wiki: every `*.md` page directly in `$WIKI_HOME/pages` (default `~/.local/share/agent-wiki/pages`). A wiki result has `source` `wiki` and project `wiki`, its `title` and `summary` stand in for `name` and `description`, and its `kind` is its type; text output names it `wiki:<slug>`. `-p` matches a page whose `scope` path (as written or as a Claude project key) contains the substring. When wiki pages and memory files both match, the wiki pages list first. A page is never read, searched, or sent when its frontmatter has a `gated` key in any spelling and with any value (`gated:`, `"gated":`, `{gated: no}`), when `DO NOT READ UNLESS` appears in its file name or anywhere in its frontmatter, or when its frontmatter is missing, never closes, or has a line that is not `key: value`, a list item, an indented continuation, a comment, or blank. Every page is read and checked on each sync, so a page gated in place loses its stored passages. The wiki's `index.md`, `log.md`, `SCHEMA.md`, and anything outside `pages/` (such as `inbox/`) are skipped too.
+`memory search` and `memory embed` also read the agent wiki: every `*.md` page directly in the wiki's `pages/` folder. A wiki result has `source` `wiki` and project `wiki`, its `title` and `summary` stand in for `name` and `description`, and its `kind` is its type; text output names it `wiki:<slug>`. `-p` matches a page whose `scope` path (as written or as a Claude project key) contains the substring. When wiki pages and memory files both match, the wiki pages list first. A page is never read, searched, or sent when its frontmatter has a `gated` key in any spelling and with any value (`gated:`, `"gated":`, `{gated: no}`), when `DO NOT READ UNLESS` appears in its file name or anywhere in its frontmatter, or when its frontmatter is missing, never closes, or has a line that is not `key: value`, a list item, an indented continuation, a comment, or blank. Every page is read and checked on each sync, so a page gated in place loses its stored passages. The wiki's `index.md`, `log.md`, `SCHEMA.md`, and anything outside `pages/` (such as `inbox/`) are skipped too.
 
-[wiki-memory](https://github.com/safzanpirani/wiki-memory) writes these pages, and its README describes how the two tools work together. Its installer puts the wiki at `~/.local/share/wiki-memory/wiki`, so set `WIKI_HOME` to that path for dejavu to find the pages.
+[wiki-memory](https://github.com/safzanpirani/wiki-memory) writes these pages, and its README describes how the two tools work together. dejavu finds the wiki in this order: `$WIKI_HOME`; the `WIKI_HOME` line of wiki-memory's settings file (`$WIKI_CONFIG/env`, default `~/.config/wiki-memory/env`); `~/.local/share/agent-wiki`; and wiki-memory's default `~/.local/share/wiki-memory/wiki` when only that one exists. When `dejavu` is on the `PATH`, wiki-memory's session block tells agents to use `dejavu memory search`.
 
 #### Search memory by meaning
 
