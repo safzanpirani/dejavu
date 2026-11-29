@@ -55,6 +55,186 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Where a chunk is in the embedding queue: the `memory_chunks.status` column.
+/// [`Change::rule`] says which status may follow which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChunkStatus {
+    /// Waiting to be sent, in a batch or through the standard endpoint.
+    Pending,
+    /// Out with the provider in the batch named by `batch_id`.
+    Submitted,
+    /// Holds the vector made by `model` at `dims`.
+    Done,
+    /// The provider rejected its text; it stays searchable by keyword.
+    Failed,
+    /// A batch did not deliver its vector; it goes through the standard endpoint.
+    Retry,
+    /// Looks like it holds a credential: no text is stored and nothing is sent.
+    Withheld,
+}
+
+impl ChunkStatus {
+    const ALL: [Self; 6] = [
+        Self::Pending,
+        Self::Submitted,
+        Self::Done,
+        Self::Failed,
+        Self::Retry,
+        Self::Withheld,
+    ];
+    /// Queued and not yet with the provider: the rows a sync drops unsent.
+    const UNSENT: [Self; 2] = [Self::Pending, Self::Retry];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Submitted => "submitted",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Retry => "retry",
+            Self::Withheld => "withheld",
+        }
+    }
+
+    /// The status as an SQL string literal.
+    fn sql(self) -> String {
+        format!("'{}'", self.as_str())
+    }
+}
+
+/// Statuses as SQL string literals for an `IN (…)` list.
+fn sql_list(statuses: &[ChunkStatus]) -> String {
+    statuses
+        .iter()
+        .map(|status| status.sql())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+impl std::str::FromStr for ChunkStatus {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, String> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.as_str() == name)
+            .ok_or_else(|| format!("unknown chunk status {name:?}"))
+    }
+}
+
+impl rusqlite::ToSql for ChunkStatus {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(self.as_str().into())
+    }
+}
+
+impl rusqlite::types::FromSql for ChunkStatus {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        value
+            .as_str()?
+            .parse()
+            .map_err(|error: String| rusqlite::types::FromSqlError::Other(error.into()))
+    }
+}
+
+/// What moves a chunk from one status to another. Every statement that
+/// writes `status` takes the status it writes from [`Change::rule`], and so
+/// does its guard (the statuses a row must have for the statement to touch
+/// it) wherever the guard is fixed. The guards are the concurrency
+/// protection: a row another process moved meanwhile is left alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    /// Sync: a new passage joins the queue.
+    Queue,
+    /// Sync: a new passage that looks like a credential is stored without text.
+    WithholdNew,
+    /// Sync: a kept passage whose title now looks like a credential loses
+    /// its text and vector. Its guard is `status != <withheld>`: every other status.
+    Withhold,
+    /// Sync: a withheld passage whose title is clean again gets its text back.
+    Unwithhold,
+    /// Submit: pending passages go out in a batch.
+    Submit,
+    /// Collect: a vector arrives from the standard endpoint or a finished
+    /// batch. The guard is the status the row had when it was read.
+    Collect,
+    /// Fail: the provider rejected a passage's text (HTTP 400). The guard is
+    /// the status the row had when it was read.
+    Fail,
+    /// Release a batch that failed, ran past a day, cannot be read, or left
+    /// rows unanswered: its rows go to the standard endpoint.
+    Release,
+    /// Invalidate on a model change: a batch made for another model is cancelled.
+    Cancel,
+    /// Invalidate on a model change: a vector or rejection from another model.
+    Invalidate,
+    /// `dejavu memory embed --retry-failed`.
+    RetryFailed,
+}
+
+impl Change {
+    #[cfg(test)]
+    const ALL: [Self; 11] = [
+        Self::Queue,
+        Self::WithholdNew,
+        Self::Withhold,
+        Self::Unwithhold,
+        Self::Submit,
+        Self::Collect,
+        Self::Fail,
+        Self::Release,
+        Self::Cancel,
+        Self::Invalidate,
+        Self::RetryFailed,
+    ];
+
+    /// The transition table: the statuses a row may have for this change to
+    /// move it (none: the change inserts the row), and the status it leaves.
+    ///
+    /// | change      | from                                     | to        |
+    /// |-------------|------------------------------------------|-----------|
+    /// | Queue       | (new row)                                | pending   |
+    /// | WithholdNew | (new row)                                | withheld  |
+    /// | Withhold    | pending, submitted, done, failed, retry  | withheld  |
+    /// | Unwithhold  | withheld                                 | pending   |
+    /// | Submit      | pending                                  | submitted |
+    /// | Collect     | pending, retry, submitted                | done      |
+    /// | Fail        | pending, retry                           | failed    |
+    /// | Release     | submitted                                | retry     |
+    /// | Cancel      | submitted                                | pending   |
+    /// | Invalidate  | done, failed                             | pending   |
+    /// | RetryFailed | failed                                   | pending   |
+    const fn rule(self) -> (&'static [ChunkStatus], ChunkStatus) {
+        use ChunkStatus::{Done, Failed, Pending, Retry, Submitted, Withheld};
+        match self {
+            Self::Queue => (&[], Pending),
+            Self::WithholdNew => (&[], Withheld),
+            Self::Withhold => (&[Pending, Submitted, Done, Failed, Retry], Withheld),
+            Self::Unwithhold => (&[Withheld], Pending),
+            Self::Submit => (&[Pending], Submitted),
+            Self::Collect => (&[Pending, Retry, Submitted], Done),
+            Self::Fail => (&[Pending, Retry], Failed),
+            Self::Release => (&[Submitted], Retry),
+            Self::Cancel => (&[Submitted], Pending),
+            Self::Invalidate => (&[Done, Failed], Pending),
+            Self::RetryFailed => (&[Failed], Pending),
+        }
+    }
+
+    const fn guard(self) -> &'static [ChunkStatus] {
+        self.rule().0
+    }
+
+    const fn target(self) -> ChunkStatus {
+        self.rule().1
+    }
+
+    /// The guard as SQL literals for `status IN (…)`.
+    fn guard_sql(self) -> String {
+        sql_list(self.guard())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Chunk {
     /// File stem, project and frontmatter description: context every chunk carries.
@@ -363,7 +543,10 @@ fn rehash_passages(database: &Connection) -> Result<(), String> {
         }
         let rows: Vec<(i64, String, String)> = {
             let mut statement = database
-                .prepare("SELECT id, title, text FROM memory_chunks WHERE status != 'withheld'")
+                .prepare(&format!(
+                    "SELECT id, title, text FROM memory_chunks WHERE status != {}",
+                    ChunkStatus::Withheld.sql()
+                ))
                 .map_err(sql)?;
             statement
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
@@ -578,10 +761,11 @@ fn sync_root(
         Vec::new()
     } else {
         let mut statement = database
-            .prepare(
+            .prepare(&format!(
                 "SELECT DISTINCT path FROM memory_chunks
-                 WHERE root = ? AND status IN ('pending', 'retry')",
-            )
+                 WHERE root = ? AND status IN ({})",
+                sql_list(&ChunkStatus::UNSENT)
+            ))
             .map_err(sql)?;
         let paths = statement
             .query_map([root], |row| row.get::<_, String>(0))
@@ -597,18 +781,17 @@ fn sync_root(
         return Ok(stats);
     }
 
+    let drop_unsent = format!(
+        "DELETE FROM memory_chunks WHERE path = ? AND status IN ({})",
+        sql_list(&ChunkStatus::UNSENT)
+    );
     // IMMEDIATE takes the write lock before any check below, so a sync in another
     // process cannot commit between the re-stat and this one's writes.
     let transaction = database
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(sql)?;
     for path in &unsent_off {
-        stats.chunks_removed += transaction
-            .execute(
-                "DELETE FROM memory_chunks WHERE path = ? AND status IN ('pending', 'retry')",
-                [path],
-            )
-            .map_err(sql)?;
+        stats.chunks_removed += transaction.execute(&drop_unsent, [path]).map_err(sql)?;
         // Forget its size and mtime, so the file is chunked again once the rule goes.
         transaction
             .execute(
@@ -636,10 +819,7 @@ fn sync_root(
             .map(|(size, mtime)| (i64::try_from(size).unwrap_or(i64::MAX), mtime));
         if now != stat {
             stats.chunks_removed += transaction
-                .execute(
-                    "DELETE FROM memory_chunks WHERE path = ? AND status IN ('pending', 'retry')",
-                    [&file.path],
-                )
+                .execute(&drop_unsent, [&file.path])
                 .map_err(sql)?;
             transaction
                 .execute(
@@ -669,9 +849,12 @@ fn sync_root(
                     // Same text, but the title now looks like a credential: keep nothing of it.
                     let changed = transaction
                         .execute(
-                            "UPDATE memory_chunks SET chunk_no = ?, title = '', text = '', status = 'withheld',
-                             vec = NULL, model = NULL, dims = NULL, batch_id = NULL, batch_pos = NULL,
-                             updated_at = ? WHERE id = ? AND status != 'withheld'",
+                            &format!(
+                                "UPDATE memory_chunks SET chunk_no = ?, title = '', text = '', status = {to},
+                                 vec = NULL, model = NULL, dims = NULL, batch_id = NULL, batch_pos = NULL,
+                                 updated_at = ? WHERE id = ? AND status != {to}",
+                                to = Change::Withhold.target().sql()
+                            ),
                             params![number as i64, now_ms, id],
                         )
                         .map_err(sql)?;
@@ -682,20 +865,24 @@ fn sync_root(
                     // re-embed. A row withheld for its old title gets its text back and queues.
                     transaction
                         .execute(
-                            "UPDATE memory_chunks SET chunk_no = ?, title = ?,
-                             text = CASE WHEN status = 'withheld' THEN ? ELSE text END,
-                             updated_at = CASE WHEN status = 'withheld' THEN ? ELSE updated_at END,
-                             status = CASE WHEN status = 'withheld' THEN 'pending' ELSE status END
-                             WHERE id = ?",
+                            &format!(
+                                "UPDATE memory_chunks SET chunk_no = ?, title = ?,
+                                 text = CASE WHEN status IN ({from}) THEN ? ELSE text END,
+                                 updated_at = CASE WHEN status IN ({from}) THEN ? ELSE updated_at END,
+                                 status = CASE WHEN status IN ({from}) THEN {to} ELSE status END
+                                 WHERE id = ?",
+                                from = Change::Unwithhold.guard_sql(),
+                                to = Change::Unwithhold.target().sql()
+                            ),
                             params![number as i64, chunk.title, chunk.text, now_ms, id],
                         )
                         .map_err(sql)?;
                 }
                 None => {
-                    let (status, text) = if chunk.withheld {
-                        ("withheld", "")
+                    let (change, text) = if chunk.withheld {
+                        (Change::WithholdNew, "")
                     } else {
-                        ("pending", chunk.text.as_str())
+                        (Change::Queue, chunk.text.as_str())
                     };
                     transaction
                         .execute(
@@ -713,7 +900,7 @@ fn sync_root(
                                     chunk.title.as_str()
                                 },
                                 text,
-                                status,
+                                change.target(),
                                 now_ms
                             ],
                         )
@@ -763,12 +950,19 @@ fn store_vector(
     embedder: &dyn Embedder,
     now_ms: i64,
 ) -> Result<bool, String> {
+    let change = Change::Collect;
+    debug_assert!(
+        change.guard().contains(&row.status),
+        "{change:?} from {:?}",
+        row.status
+    );
     database
         .execute(
-            "UPDATE memory_chunks SET status = 'done', vec = ?, model = ?, dims = ?,
+            "UPDATE memory_chunks SET status = ?, vec = ?, model = ?, dims = ?,
              batch_id = NULL, batch_pos = NULL, updated_at = ?
              WHERE id = ? AND path = ? AND content_sha = ? AND status = ?",
             params![
+                change.target(),
                 blob(vector),
                 embedder.model(),
                 embedder.dims() as i64,
@@ -828,7 +1022,7 @@ struct RowKey {
     id: i64,
     path: String,
     sha: String,
-    status: String,
+    status: ChunkStatus,
 }
 
 struct Row {
@@ -843,7 +1037,7 @@ struct Row {
 /// checked against every row, so it also holds back a memory file of that name.
 fn rows_with_status(
     database: &Connection,
-    statuses: &[&str],
+    statuses: &[ChunkStatus],
     options: &AdvanceOptions,
 ) -> Result<Vec<Row>, String> {
     let marks = |n: usize| vec!["?"; n].join(", ");
@@ -866,7 +1060,10 @@ fn rows_with_status(
     let mut rows = Vec::new();
     let mut query = statement
         .query(rusqlite::params_from_iter(
-            statuses.iter().chain(options.roots),
+            statuses
+                .iter()
+                .map(|status| status.as_str())
+                .chain(options.roots.iter().copied()),
         ))
         .map_err(sql)?;
     while let Some(row) = query.next().map_err(sql)? {
@@ -889,12 +1086,19 @@ fn rows_with_status(
 }
 
 fn mark_failed(database: &Connection, row: &RowKey, embedder: &dyn Embedder) -> Result<(), String> {
+    let change = Change::Fail;
+    debug_assert!(
+        change.guard().contains(&row.status),
+        "{change:?} from {:?}",
+        row.status
+    );
     database
         .execute(
-            "UPDATE memory_chunks SET status = 'failed', vec = NULL, model = ?, dims = ?,
+            "UPDATE memory_chunks SET status = ?, vec = NULL, model = ?, dims = ?,
              batch_id = NULL, batch_pos = NULL
              WHERE id = ? AND path = ? AND content_sha = ? AND status = ?",
             params![
+                change.target(),
                 embedder.model(),
                 embedder.dims() as i64,
                 row.id,
@@ -1060,12 +1264,17 @@ fn still_queued<'a>(
     Ok(live)
 }
 
-fn release_batch(database: &Connection, batch: &str, status: &str) -> Result<(), String> {
+/// Takes a batch's rows back from the provider ([`Change::Release`] or
+/// [`Change::Cancel`]) and forgets the batch.
+fn release_batch(database: &Connection, batch: &str, change: Change) -> Result<(), String> {
     database
         .execute(
-            "UPDATE memory_chunks SET status = ?, batch_id = NULL, batch_pos = NULL
-             WHERE batch_id = ? AND status = 'submitted'",
-            [status, batch],
+            &format!(
+                "UPDATE memory_chunks SET status = ?, batch_id = NULL, batch_pos = NULL
+                 WHERE batch_id = ? AND status IN ({})",
+                change.guard_sql()
+            ),
+            params![change.target(), batch],
         )
         .map_err(sql)?;
     database
@@ -1077,12 +1286,13 @@ fn release_batch(database: &Connection, batch: &str, status: &str) -> Result<(),
         .map_err(sql)
 }
 
-/// One process at a time moves the queue: the holder of this `memory_meta`
-/// row, whose value is `<expiry ms>:<pid>`. The holder renews it before each
-/// provider call and stops when it finds the lease gone. A holder that died
-/// without releasing it (killed, crashed) loses it to the next process at
-/// once; otherwise it expires. It outlasts the longest single call (a pool of
-/// keys that each time out).
+/// One process at a time moves the queue: the holder of the [`Lease`] in this
+/// `memory_meta` row. The holder renews it before each provider call and
+/// stops when it finds the lease gone. A holder that died without releasing
+/// it (killed, crashed) loses it to the next process at once; otherwise it
+/// expires. It outlasts the longest single call (a pool of keys that each
+/// time out). Every write is a compare-and-swap on the value read, so of two
+/// processes acting on the same lease only one succeeds.
 const LEASE_KEY: &str = "advance_lease";
 const LEASE_MS: i64 = 30 * 60 * 1000;
 const LEASE_HELD: &str = "another dejavu process is embedding memory; skipped";
@@ -1094,42 +1304,108 @@ fn wall_ms() -> i64 {
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
+/// The advance lease, stored as `<expiry ms>:<pid>` (the format dejavu 0.7.1
+/// writes). Wall-clock time, not `AdvanceOptions::now_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Lease {
+    expires_ms: i64,
+    /// `None` when the stored holder is not a process id.
+    pid: Option<u32>,
+}
+
+/// Who holds the advance lease, seen from this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    /// No lease is stored.
+    Free,
+    /// This process holds it. Once it `lapsed`, another process may have taken
+    /// it over and done the work this one has in hand.
+    Mine { lapsed: bool },
+    /// Another process holds it, and neither has it expired nor is that
+    /// process known to be gone.
+    Held,
+    /// Another process holds it and the system confirms that process is gone.
+    HeldByDeadProcess,
+    /// Another process held it and it expired.
+    Expired,
+}
+
+impl Lease {
+    /// A lease for this process, from `now` for [`LEASE_MS`].
+    fn mine(now: i64) -> Self {
+        Self {
+            expires_ms: now + LEASE_MS,
+            pid: Some(std::process::id()),
+        }
+    }
+
+    /// Reads a stored lease. An expiry that is not a number reads as 0, so
+    /// such a lease counts as expired.
+    fn parse(value: &str) -> Self {
+        let (expiry, pid) = value.split_once(':').unwrap_or((value, ""));
+        Self {
+            expires_ms: expiry.parse().unwrap_or(0),
+            pid: pid.parse().ok(),
+        }
+    }
+
+    /// Who holds the stored lease `value` at `now`. The index lives on this
+    /// machine, so a holder's pid is a local process; it is probed only for a
+    /// lease another process holds that has not expired.
+    fn holder(value: Option<&str>, now: i64) -> Holder {
+        let Some(lease) = value.map(Self::parse) else {
+            return Holder::Free;
+        };
+        let lapsed = lease.expires_ms < now;
+        if lease.pid == Some(std::process::id()) {
+            Holder::Mine { lapsed }
+        } else if lapsed {
+            Holder::Expired
+        } else if lease.pid.is_some_and(process_gone) {
+            Holder::HeldByDeadProcess
+        } else {
+            Holder::Held
+        }
+    }
+}
+
+impl std::fmt::Display for Lease {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}:", self.expires_ms)?;
+        match self.pid {
+            Some(pid) => write!(formatter, "{pid}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Stores `next` in place of the lease value `stored` (`None`: no lease), only
+/// while the row still reads that. False when another process changed it.
+fn swap_lease(database: &Connection, stored: Option<&str>, next: &Lease) -> Result<bool, String> {
+    let changed = match stored {
+        None => database.execute(
+            "INSERT INTO memory_meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING",
+            params![LEASE_KEY, next.to_string()],
+        ),
+        Some(stored) => database.execute(
+            "UPDATE memory_meta SET value = ?2 WHERE key = ?1 AND value = ?3",
+            params![LEASE_KEY, next.to_string(), stored],
+        ),
+    };
+    changed.map(|changed| changed == 1).map_err(sql)
+}
+
 /// Takes or renews the advance lease. False while another live process holds
-/// a lease that has not expired. Wall-clock time, not `AdvanceOptions::now_ms`.
+/// a lease that has not expired, or when another process took it first.
 fn take_lease(database: &Connection) -> Result<bool, String> {
     let now = wall_ms();
-    let owner = std::process::id().to_string();
-    let value = format!("{}:{owner}", now + LEASE_MS);
-    let taken = database
-        .execute(
-            "INSERT INTO memory_meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value
-             WHERE CAST(memory_meta.value AS INTEGER) < ?3
-                OR substr(memory_meta.value, instr(memory_meta.value, ':') + 1) = ?4",
-            params![LEASE_KEY, value, now, owner],
-        )
-        .map_err(sql)?;
-    if taken == 1 {
-        return Ok(true);
+    let stored = meta_get(database, LEASE_KEY)?;
+    match Lease::holder(stored.as_deref(), now) {
+        Holder::Held => Ok(false),
+        Holder::Free | Holder::Mine { .. } | Holder::HeldByDeadProcess | Holder::Expired => {
+            swap_lease(database, stored.as_deref(), &Lease::mine(now))
+        }
     }
-    // The index lives on this machine, so its holder's pid is a local process.
-    let Some(held) = meta_get(database, LEASE_KEY)? else {
-        return Ok(false);
-    };
-    let dead = held
-        .split_once(':')
-        .and_then(|(_, pid)| pid.parse::<u32>().ok())
-        .is_some_and(process_gone);
-    if !dead {
-        return Ok(false);
-    }
-    database
-        .execute(
-            "UPDATE memory_meta SET value = ?2 WHERE key = ?1 AND value = ?3",
-            params![LEASE_KEY, value, held],
-        )
-        .map(|changed| changed == 1)
-        .map_err(sql)
 }
 
 /// Whether the system confirms that no local process has this id. Anything
@@ -1167,31 +1443,36 @@ fn process_gone(pid: u32) -> bool {
 /// caller makes no further calls and drops what it read.
 fn keep_lease(database: &Connection, stats: &mut AdvanceStats) -> Result<bool, String> {
     let now = wall_ms();
-    let owner = std::process::id().to_string();
-    let held = database
-        .execute(
-            "UPDATE memory_meta SET value = ?2
-             WHERE key = ?1 AND CAST(value AS INTEGER) >= ?3
-               AND substr(value, instr(value, ':') + 1) = ?4",
-            params![LEASE_KEY, format!("{}:{owner}", now + LEASE_MS), now, owner],
-        )
-        .map(|changed| changed == 1)
-        .map_err(sql)?;
+    let stored = meta_get(database, LEASE_KEY)?;
+    let held = match Lease::holder(stored.as_deref(), now) {
+        Holder::Mine { lapsed: false } => {
+            swap_lease(database, stored.as_deref(), &Lease::mine(now))?
+        }
+        Holder::Free
+        | Holder::Mine { lapsed: true }
+        | Holder::Held
+        | Holder::HeldByDeadProcess
+        | Holder::Expired => false,
+    };
     if !held {
         stats.notes.push(LEASE_LOST.into());
     }
     Ok(held)
 }
 
+/// Drops the lease if this process holds it, expired or not.
 fn release_lease(database: &Connection) -> Result<(), String> {
-    database
-        .execute(
-            "DELETE FROM memory_meta
-             WHERE key = ?1 AND substr(value, instr(value, ':') + 1) = ?2",
-            params![LEASE_KEY, std::process::id().to_string()],
-        )
-        .map(|_| ())
-        .map_err(sql)
+    let stored = meta_get(database, LEASE_KEY)?;
+    match Lease::holder(stored.as_deref(), wall_ms()) {
+        Holder::Mine { .. } => database
+            .execute(
+                "DELETE FROM memory_meta WHERE key = ?1 AND value = ?2",
+                params![LEASE_KEY, stored],
+            )
+            .map(|_| ())
+            .map_err(sql),
+        Holder::Free | Holder::Held | Holder::HeldByDeadProcess | Holder::Expired => Ok(()),
+    }
 }
 
 /// A changed model or size makes every stored vector incomparable: cancel
@@ -1215,12 +1496,16 @@ fn invalidate(database: &Connection, embedder: &dyn Embedder) -> Result<(), Stri
     }
     for batch in stale {
         embedder.cancel_batch(&batch);
-        release_batch(database, &batch, "pending")?;
+        release_batch(database, &batch, Change::Cancel)?;
     }
     database
         .execute(
-            "UPDATE memory_chunks SET status = 'pending', vec = NULL, model = NULL, dims = NULL
-             WHERE status IN ('done', 'failed') AND (model IS NOT ? OR dims IS NOT ?)",
+            &format!(
+                "UPDATE memory_chunks SET status = {}, vec = NULL, model = NULL, dims = NULL
+                 WHERE status IN ({}) AND (model IS NOT ? OR dims IS NOT ?)",
+                Change::Invalidate.target().sql(),
+                Change::Invalidate.guard_sql()
+            ),
             params![model, dims],
         )
         .map(|_| ())
@@ -1285,29 +1570,29 @@ fn advance_leased(
                 retryable: true, ..
             }) if late => {
                 embedder.cancel_batch(&batch);
-                release_batch(database, &batch, "retry")?;
+                release_batch(database, &batch, Change::Release)?;
                 stats.notes.push(format!(
                     "{batch} was not done after 24 h; re-embedding its chunks now"
                 ));
             }
             Ok(BatchPoll::Running) => {}
             Ok(BatchPoll::Done(results)) => {
+                let answered = format!(
+                    "SELECT id, content_sha, path FROM memory_chunks
+                     WHERE batch_id = ? AND batch_pos = ? AND status = {}",
+                    ChunkStatus::Submitted.sql()
+                );
                 for (position, result) in results.iter().enumerate() {
                     // The row is gone when its text changed while the batch was out.
                     let key: Option<RowKey> = database
-                        .query_row(
-                            "SELECT id, content_sha, path FROM memory_chunks
-                             WHERE batch_id = ? AND batch_pos = ? AND status = 'submitted'",
-                            params![batch, position as i64],
-                            |row| {
-                                Ok(RowKey {
-                                    id: row.get(0)?,
-                                    path: row.get(2)?,
-                                    sha: row.get(1)?,
-                                    status: "submitted".into(),
-                                })
-                            },
-                        )
+                        .query_row(&answered, params![batch, position as i64], |row| {
+                            Ok(RowKey {
+                                id: row.get(0)?,
+                                path: row.get(2)?,
+                                sha: row.get(1)?,
+                                status: ChunkStatus::Submitted,
+                            })
+                        })
                         .optional()
                         .map_err(sql)?;
                     match (key, result) {
@@ -1323,17 +1608,17 @@ fn advance_leased(
                     }
                 }
                 // Rows the batch answered with an error, or not at all.
-                release_batch(database, &batch, "retry")?;
+                release_batch(database, &batch, Change::Release)?;
             }
             Ok(BatchPoll::Failed(reason)) => {
-                release_batch(database, &batch, "retry")?;
+                release_batch(database, &batch, Change::Release)?;
                 stats.notes.push(format!(
                     "{batch} failed ({reason}); re-embedding its chunks now"
                 ));
             }
             // A batch that can never be read again (deleted, 404): give up on it.
             Err(error) if !error.retryable => {
-                release_batch(database, &batch, "retry")?;
+                release_batch(database, &batch, Change::Release)?;
                 stats.notes.push(format!(
                     "{batch} could not be read ({}); re-embedding its chunks now",
                     error
@@ -1349,9 +1634,9 @@ fn advance_leased(
     let standard = rows_with_status(
         database,
         if batching {
-            &["retry"]
+            &[ChunkStatus::Retry]
         } else {
-            &["retry", "pending"]
+            &[ChunkStatus::Retry, ChunkStatus::Pending]
         },
         options,
     )?;
@@ -1360,7 +1645,13 @@ fn advance_leased(
         return Ok(stats);
     }
 
-    let pending = rows_with_status(database, &["pending"], options)?;
+    let pending = rows_with_status(database, &[ChunkStatus::Pending], options)?;
+    let submit = format!(
+        "UPDATE memory_chunks SET status = {}, batch_id = ?, batch_pos = ?
+         WHERE id = ? AND path = ? AND content_sha = ? AND status IN ({})",
+        Change::Submit.target().sql(),
+        Change::Submit.guard_sql()
+    );
     let mut start = 0;
     while start < pending.len() {
         let mut end = start;
@@ -1398,9 +1689,14 @@ fn advance_leased(
                 for (position, row) in group.iter().enumerate() {
                     transaction
                         .execute(
-                            "UPDATE memory_chunks SET status = 'submitted', batch_id = ?, batch_pos = ?
-                             WHERE id = ? AND path = ? AND content_sha = ? AND status = 'pending'",
-                            params![batch, position as i64, row.key.id, row.key.path, row.key.sha],
+                            &submit,
+                            params![
+                                batch,
+                                position as i64,
+                                row.key.id,
+                                row.key.path,
+                                row.key.sha
+                            ],
                         )
                         .map_err(sql)?;
                 }
@@ -1434,8 +1730,12 @@ fn advance_leased(
 pub fn requeue_failed(database: &Connection) -> Result<usize, String> {
     database
         .execute(
-            "UPDATE memory_chunks SET status = 'pending', model = NULL, dims = NULL
-             WHERE status = 'failed'",
+            &format!(
+                "UPDATE memory_chunks SET status = {}, model = NULL, dims = NULL
+                 WHERE status IN ({})",
+                Change::RetryFailed.target().sql(),
+                Change::RetryFailed.guard_sql()
+            ),
             [],
         )
         .map_err(sql)
@@ -1468,7 +1768,8 @@ pub fn status(database: &Connection, roots: &[&str]) -> Result<EmbedStatus, Stri
             .query_row(
                 &format!(
                     "SELECT count(DISTINCT batch_id) FROM memory_chunks
-                     WHERE status = 'submitted' AND batch_id IS NOT NULL AND root IN ({marks})"
+                     WHERE status = {} AND batch_id IS NOT NULL AND root IN ({marks})",
+                    ChunkStatus::Submitted.sql()
                 ),
                 rusqlite::params_from_iter(roots),
                 |row| row.get::<_, i64>(0),
@@ -1498,14 +1799,14 @@ pub fn status(database: &Connection, roots: &[&str]) -> Result<EmbedStatus, Stri
             let (name, n) = row.map_err(sql)?;
             let n = n as usize;
             status.chunks += n;
-            match name.as_str() {
-                "done" => status.done += n,
-                "pending" => status.pending += n,
-                "submitted" => status.submitted += n,
-                "retry" => status.retry += n,
-                "failed" => status.failed += n,
-                "withheld" => status.withheld += n,
-                _ => {}
+            match name.parse() {
+                Ok(ChunkStatus::Done) => status.done += n,
+                Ok(ChunkStatus::Pending) => status.pending += n,
+                Ok(ChunkStatus::Submitted) => status.submitted += n,
+                Ok(ChunkStatus::Retry) => status.retry += n,
+                Ok(ChunkStatus::Failed) => status.failed += n,
+                Ok(ChunkStatus::Withheld) => status.withheld += n,
+                Err(_) => {}
             }
         }
     }
@@ -1537,10 +1838,11 @@ pub fn nearest(
     let mut best: HashMap<String, (f32, i64, Source)> = HashMap::new();
     {
         let mut statement = database
-            .prepare(
+            .prepare(&format!(
                 "SELECT id, path, vec, root FROM memory_chunks
-                 WHERE root IN (?, ?) AND status = 'done' AND model = ? AND dims = ?",
-            )
+                 WHERE root IN (?, ?) AND status = {} AND model = ? AND dims = ?",
+                ChunkStatus::Done.sql()
+            ))
             .map_err(sql)?;
         let mut rows = statement
             .query(params![
@@ -1993,8 +2295,95 @@ mod tests {
         )
     }
 
-    fn open(dir: &TempDir) -> Connection {
+    fn open_unchecked(dir: &TempDir) -> Connection {
         open_store(dir.path().join("index.sqlite").to_str().unwrap()).unwrap()
+    }
+
+    /// The index, with this connection refusing any status change that
+    /// [`Change::rule`] does not list: every test that writes through it
+    /// checks the transitions the code makes against the table.
+    fn open(dir: &TempDir) -> Connection {
+        let database = open_unchecked(dir);
+        database
+            .execute_batch(
+                "CREATE TEMP TABLE chunk_transitions (from_status TEXT, to_status TEXT NOT NULL);
+                 CREATE TEMP TRIGGER chunk_insert_checked BEFORE INSERT ON memory_chunks
+                 WHEN NOT EXISTS (SELECT 1 FROM chunk_transitions
+                                  WHERE from_status IS NULL AND to_status = new.status)
+                 BEGIN SELECT RAISE(ABORT, 'no transition inserts a chunk with this status'); END;
+                 CREATE TEMP TRIGGER chunk_update_checked BEFORE UPDATE OF status ON memory_chunks
+                 WHEN old.status IS NOT new.status
+                  AND NOT EXISTS (SELECT 1 FROM chunk_transitions
+                                  WHERE from_status = old.status AND to_status = new.status)
+                 BEGIN SELECT RAISE(ABORT, 'chunk status change not in the transition table'); END;",
+            )
+            .unwrap();
+        for change in Change::ALL {
+            let (from, to) = change.rule();
+            let from: Vec<Option<ChunkStatus>> = if from.is_empty() {
+                vec![None]
+            } else {
+                from.iter().copied().map(Some).collect()
+            };
+            for from in from {
+                database
+                    .execute(
+                        "INSERT INTO chunk_transitions VALUES (?, ?)",
+                        params![from, to],
+                    )
+                    .unwrap();
+            }
+        }
+        database
+    }
+
+    #[test]
+    fn the_transition_table_is_checked_on_every_status_write() {
+        let files = Files::default();
+        files.put("a.md", "The disk filled up.");
+        let dir = TempDir::new("dejavu-embed-").unwrap();
+        let mut database = open(&dir);
+        sync(&mut database, "/mem", None, &Rules::default(), &files, 1).unwrap();
+        // Nothing moves a chunk from pending to retry; only a batch's rows go there.
+        let refused = database.execute(
+            &format!(
+                "UPDATE memory_chunks SET status = {}",
+                ChunkStatus::Retry.sql()
+            ),
+            [],
+        );
+        assert!(
+            refused
+                .unwrap_err()
+                .to_string()
+                .contains("transition table")
+        );
+        let refused = database.execute(
+            &format!(
+                "INSERT INTO memory_chunks (root, path, chunk_no, content_sha, title, text, status, updated_at)
+                 VALUES ('/mem', 'b.md', 0, 'x', '', '', {}, 1)",
+                ChunkStatus::Done.sql()
+            ),
+            [],
+        );
+        assert!(refused.is_err());
+    }
+
+    #[test]
+    fn chunk_statuses_read_back_and_the_withhold_guard_is_every_other_status() {
+        for status in ChunkStatus::ALL {
+            assert_eq!(status.as_str().parse::<ChunkStatus>(), Ok(status));
+        }
+        assert!("queued".parse::<ChunkStatus>().is_err());
+        // The withhold statement guards with `status != <withheld>`.
+        let others: Vec<ChunkStatus> = ChunkStatus::ALL
+            .into_iter()
+            .filter(|status| *status != Change::Withhold.target())
+            .collect();
+        assert_eq!(Change::Withhold.guard(), others);
+        for change in Change::ALL {
+            assert!(!change.guard().contains(&change.target()), "{change:?}");
+        }
     }
 
     static NO_RULES: std::sync::LazyLock<Rules> = std::sync::LazyLock::new(Rules::default);
@@ -2008,9 +2397,16 @@ mod tests {
         let dir = TempDir::new("dejavu-embed-").unwrap();
         let mut database = open(&dir);
         sync(&mut database, "/mem", None, &Rules::default(), &files, 1).unwrap();
-        // As a model change or --retry-failed would leave them.
-        database
-            .execute("UPDATE memory_chunks SET status = 'retry'", [])
+        // As a model change or --retry-failed would leave them. A fixture, not
+        // a transition the code makes, so it skips the transition check.
+        open_unchecked(&dir)
+            .execute(
+                &format!(
+                    "UPDATE memory_chunks SET status = {}",
+                    ChunkStatus::Retry.sql()
+                ),
+                [],
+            )
             .unwrap();
         let rules = Rules::parse(
             "off /mem/-proj/memory/a.md\nskip /mem/-proj/memory/b.md",
@@ -2549,6 +2945,10 @@ mod tests {
         gone.wait().unwrap();
         let lease = format!("{}:{}", wall_ms() + 60_000, gone.id());
         meta_set(&database, LEASE_KEY, &lease).unwrap();
+        assert_eq!(
+            Lease::holder(Some(&lease), wall_ms()),
+            Holder::HeldByDeadProcess
+        );
         assert!(take_lease(&database).unwrap());
         let owner = std::process::id().to_string();
         let held = meta_get(&database, LEASE_KEY).unwrap().unwrap();
@@ -2558,7 +2958,15 @@ mod tests {
         let mut alive = long.spawn().unwrap();
         let lease = format!("{}:{}", wall_ms() + 60_000, alive.id());
         meta_set(&database, LEASE_KEY, &lease).unwrap();
+        assert_eq!(Lease::holder(Some(&lease), wall_ms()), Holder::Held);
         assert!(!take_lease(&database).unwrap());
+        assert_eq!(meta_get(&database, LEASE_KEY).unwrap(), Some(lease));
+
+        // Once expired, even a live holder's lease is taken.
+        let lease = format!("{}:{}", wall_ms() - 1, alive.id());
+        meta_set(&database, LEASE_KEY, &lease).unwrap();
+        assert_eq!(Lease::holder(Some(&lease), wall_ms()), Holder::Expired);
+        assert!(take_lease(&database).unwrap());
         alive.kill().unwrap();
         alive.wait().unwrap();
     }
@@ -2575,12 +2983,69 @@ mod tests {
         let owner = std::process::id();
         meta_set(&database, LEASE_KEY, &format!("{}:{owner}", wall_ms() - 1)).unwrap();
         assert!(!keep_lease(&database, &mut stats).unwrap());
+        // Another process took the lapsed lease: it is neither renewed nor released.
+        let theirs = format!("{}:other", wall_ms() + 60_000);
+        meta_set(&database, LEASE_KEY, &theirs).unwrap();
+        assert!(!keep_lease(&database, &mut stats).unwrap());
+        release_lease(&database).unwrap();
+        assert_eq!(meta_get(&database, LEASE_KEY).unwrap(), Some(theirs));
         database
             .execute("DELETE FROM memory_meta WHERE key = ?", [LEASE_KEY])
             .unwrap();
         assert!(!keep_lease(&database, &mut stats).unwrap());
         assert_eq!(meta_get(&database, LEASE_KEY).unwrap(), None);
-        assert_eq!(stats.notes, [LEASE_LOST, LEASE_LOST]);
+        assert_eq!(stats.notes, [LEASE_LOST, LEASE_LOST, LEASE_LOST]);
+    }
+
+    #[test]
+    fn a_lease_is_stored_as_0_7_1_wrote_it_and_swapped_only_while_unchanged() {
+        let dir = TempDir::new("dejavu-embed-").unwrap();
+        let database = open(&dir);
+        let now = wall_ms();
+        let me = std::process::id();
+        let mine = Lease::mine(now);
+        assert_eq!(mine.to_string(), format!("{}:{me}", now + LEASE_MS));
+        assert_eq!(Lease::parse(&mine.to_string()), mine);
+        assert_eq!(
+            Lease::parse("123:other"),
+            Lease {
+                expires_ms: 123,
+                pid: None
+            }
+        );
+        assert_eq!(Lease::parse("unreadable").expires_ms, 0);
+        let at = |expires_ms: i64, holder: &str| format!("{expires_ms}:{holder}");
+        assert_eq!(Lease::holder(None, now), Holder::Free);
+        assert_eq!(
+            Lease::holder(Some(&at(now + 1, &me.to_string())), now),
+            Holder::Mine { lapsed: false }
+        );
+        assert_eq!(
+            Lease::holder(Some(&at(now - 1, &me.to_string())), now),
+            Holder::Mine { lapsed: true }
+        );
+        assert_eq!(
+            Lease::holder(Some(&at(now - 1, "other")), now),
+            Holder::Expired
+        );
+        assert_eq!(
+            Lease::holder(Some(&at(now + 1, "other")), now),
+            Holder::Held
+        );
+
+        // A lease another process wrote after this one read it is left alone.
+        meta_set(&database, LEASE_KEY, &at(now - 1, "other")).unwrap();
+        assert!(!swap_lease(&database, None, &mine).unwrap());
+        assert!(!swap_lease(&database, Some(&at(now - 2, "other")), &mine).unwrap());
+        assert_eq!(
+            meta_get(&database, LEASE_KEY).unwrap(),
+            Some(at(now - 1, "other"))
+        );
+        assert!(swap_lease(&database, Some(&at(now - 1, "other")), &mine).unwrap());
+        assert_eq!(
+            meta_get(&database, LEASE_KEY).unwrap(),
+            Some(mine.to_string())
+        );
     }
 
     #[test]
@@ -3250,14 +3715,14 @@ mod tests {
             ),
         );
         sync(&mut database, "/mem", None, &Rules::default(), &files, 2).unwrap();
-        let (row_status, stored): (String, String) = database
+        let (row_status, stored): (ChunkStatus, String) = database
             .query_row(
                 "SELECT status, title || text FROM memory_chunks",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!((row_status.as_str(), stored.as_str()), ("withheld", ""));
+        assert_eq!((row_status, stored.as_str()), (ChunkStatus::Withheld, ""));
 
         files.put("a.md", &note("Disk notes", "The disk filled up."));
         sync(&mut database, "/mem", None, &Rules::default(), &files, 3).unwrap();
@@ -3446,8 +3911,11 @@ mod tests {
             open_store(&path)
                 .unwrap()
                 .execute(
-                    "UPDATE memory_chunks SET status = 'withheld', text = '', title = ''
-                     WHERE path LIKE '%/z.md'",
+                    &format!(
+                        "UPDATE memory_chunks SET status = {}, text = '', title = ''
+                         WHERE path LIKE '%/z.md'",
+                        Change::Withhold.target().sql()
+                    ),
                     [],
                 )
                 .unwrap();
