@@ -369,14 +369,16 @@ pub fn memory_files(root: &str, store: &dyn MemoryStore) -> Result<Vec<MemoryFil
 }
 
 /// The pages directly in the wiki's page directory. Anything in a
-/// subdirectory (an `inbox/` of notes not yet compiled) is not a page.
+/// subdirectory (an `inbox/` of notes not yet compiled) is not a page. Paths
+/// compare in the platform's separator, so `/` and `\` both match on Windows.
 pub fn wiki_pages(pages: &str, store: &dyn MemoryStore) -> Vec<MemoryFile> {
     let base = join(pages, "");
     let mut paths: Vec<String> = store
         .glob_wiki(pages)
         .into_iter()
         .filter(|path| {
-            path.strip_prefix(base.as_str())
+            join(path, "")
+                .strip_prefix(base.as_str())
                 .and_then(|rest| rest.strip_prefix(['/', '\\']))
                 .is_some_and(|name| !name.contains(['/', '\\']) && is_wiki_page_name(name))
         })
