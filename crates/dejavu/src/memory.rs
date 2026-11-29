@@ -241,14 +241,68 @@ fn claude_projects_root(config_dir: Option<PathBuf>, home: PathBuf) -> String {
     base.join("projects").to_string_lossy().into_owned()
 }
 
-/// The agent wiki's page directory: `$WIKI_HOME/pages`, else
-/// `~/.local/share/agent-wiki/pages`.
+/// The agent wiki's page directory, `<wiki>/pages`. The wiki is `$WIKI_HOME`;
+/// else the `WIKI_HOME` line of wiki-memory's settings file
+/// (`$WIKI_CONFIG/env`, default `~/.config/wiki-memory/env`); else
+/// `~/.local/share/agent-wiki`, or wiki-memory's default
+/// `~/.local/share/wiki-memory/wiki` when only that one exists. An empty
+/// `WIKI_HOME` skips the settings file, as it does for `wiki`.
 pub fn default_wiki_pages() -> String {
-    let home = std::env::var_os("WIKI_HOME")
-        .filter(|value| !value.is_empty())
-        .map(|dir| absolute(Path::new(&dir)))
-        .unwrap_or_else(|| home_dir().join(".local/share/agent-wiki"));
-    home.join("pages").to_string_lossy().into_owned()
+    let home = home_dir();
+    let wiki = match std::env::var_os("WIKI_HOME") {
+        Some(dir) if !dir.is_empty() => expand_home(&dir.to_string_lossy(), &home),
+        Some(_) => unset_wiki_home(&home, None),
+        None => {
+            let config = std::env::var_os("WIKI_CONFIG")
+                .filter(|value| !value.is_empty())
+                .map(|dir| expand_home(&dir.to_string_lossy(), &home))
+                .unwrap_or_else(|| home.join(".config/wiki-memory"));
+            let settings = std::fs::read_to_string(config.join("env")).ok();
+            unset_wiki_home(&home, settings.as_deref())
+        }
+    };
+    wiki.join("pages").to_string_lossy().into_owned()
+}
+
+/// The wiki when `WIKI_HOME` is not in the environment: the settings file's
+/// value, else the first of the two default locations that exists.
+fn unset_wiki_home(home: &Path, settings: Option<&str>) -> PathBuf {
+    if let Some(dir) = settings.and_then(settings_wiki_home) {
+        return expand_home(dir, home);
+    }
+    let agent_wiki = home.join(".local/share/agent-wiki");
+    let wiki_memory = home.join(".local/share/wiki-memory/wiki");
+    if !agent_wiki.is_dir() && wiki_memory.is_dir() {
+        wiki_memory
+    } else {
+        agent_wiki
+    }
+}
+
+/// `WIKI_HOME` from wiki-memory's settings file, read the way `wiki` reads
+/// it: `KEY=VALUE` lines, the first `WIKI_HOME` line wins, one pair of outer
+/// quotes is removed, and an empty value means unset.
+fn settings_wiki_home(text: &str) -> Option<&str> {
+    let value = text.lines().find_map(|line| {
+        let (key, value) = line.trim().split_once('=')?;
+        (key.trim() == "WIKI_HOME").then(|| value.trim())
+    })?;
+    let unquoted = match value.as_bytes() {
+        [first, .., last] if first == last && matches!(first, b'"' | b'\'') => {
+            &value[1..value.len() - 1]
+        }
+        _ => value,
+    };
+    (!unquoted.is_empty()).then_some(unquoted)
+}
+
+/// An absolute path, with a leading `~` or `~/` taken as `home`.
+fn expand_home(dir: &str, home: &Path) -> PathBuf {
+    match dir.strip_prefix('~') {
+        Some("") => home.to_path_buf(),
+        Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        _ => absolute(Path::new(dir)),
+    }
 }
 
 /// A wiki file that is a page: Markdown, not hidden, and not one of the
@@ -345,11 +399,25 @@ pub fn corpus(
     wiki: Option<&str>,
     store: &dyn MemoryStore,
 ) -> Result<Vec<MemoryFile>, String> {
-    let mut files = memory_files(root, store)?;
+    let mut files = memory_files_beside_wiki(root, wiki, store)?;
     if let Some(pages) = wiki {
         files.extend(wiki_pages(pages, store));
     }
     Ok(files)
+}
+
+/// The memory files under `root`. When the wiki is read too, a missing
+/// `root` holds no files instead of failing: someone who keeps only a wiki
+/// has no Claude Code memory folder.
+pub fn memory_files_beside_wiki(
+    root: &str,
+    wiki: Option<&str>,
+    store: &dyn MemoryStore,
+) -> Result<Vec<MemoryFile>, String> {
+    match memory_files(root, store) {
+        Err(error) if wiki.is_some() && error.starts_with("ENOENT") => Ok(Vec::new()),
+        result => result,
+    }
 }
 
 pub fn list_memories(root: &str, store: &dyn MemoryStore) -> Result<Vec<MemoryProject>, String> {

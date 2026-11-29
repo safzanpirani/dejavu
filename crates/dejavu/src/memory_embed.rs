@@ -436,7 +436,7 @@ pub fn sync(
     let mut stats = sync_root(
         database,
         root,
-        &memory::memory_files(root, store)?,
+        &memory::memory_files_beside_wiki(root, wiki, store)?,
         rules,
         store,
         now_ms,
