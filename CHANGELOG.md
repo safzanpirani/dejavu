@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.0
 
 - `memory search` and `memory embed` find a [wiki-memory](https://github.com/safzanpirani/wiki-memory) wiki without `WIKI_HOME`. When the variable is unset, dejavu reads the `WIKI_HOME` line of wiki-memory's settings file (`$WIKI_CONFIG/env`, default `~/.config/wiki-memory/env`), then uses `~/.local/share/agent-wiki`, or `~/.local/share/wiki-memory/wiki` when only that one exists.
 - `memory search` and `memory embed` work without a Claude Code memory folder. A missing `~/.claude/projects` (or `--root`) used to stop them before they read the wiki; it now counts as no memory files. `memory list` and `memory show` still report it.
