@@ -10,17 +10,7 @@ Everything runs on your machine. dejavu keeps a SQLite index in `~/.cache/dejavu
 
 ## Quick start
 
-dejavu is one native binary, with no Bun, Node or other runtime to install. Get it from npm:
-
-```bash
-npm install -g @safzanpirani/dejavu
-# or
-bun add -g @safzanpirani/dejavu
-```
-
-The package downloads the binary for your platform from the matching GitHub release and checks its checksum. Bun skips install scripts for untrusted packages, so with Bun the first `dejavu` run downloads the binary instead. On a platform with no verified binary, the launcher says so and exits.
-
-You can also download a binary from the [latest release](https://github.com/safzanpirani/dejavu/releases/latest) and put it on your `PATH`:
+dejavu is one native binary, with no Bun, Node or other runtime to install. Download the file for your platform from the [latest release](https://github.com/safzanpirani/dejavu/releases/latest) and put it on your `PATH`:
 
 ```bash
 curl -fsSL -o ~/.local/bin/dejavu https://github.com/safzanpirani/dejavu/releases/latest/download/dejavu-darwin-arm64
@@ -29,6 +19,8 @@ ln -sf dejavu ~/.local/bin/deja
 ```
 
 Releases include `dejavu-darwin-arm64`, `dejavu-darwin-x64`, `dejavu-linux-x64`, `dejavu-linux-arm64` and `dejavu-windows-x64.exe`, with SHA-256 sums in `checksums.txt`.
+
+The repository also holds an npm package, `@safzanpirani/dejavu`, that downloads and checks the same binary. It is not published on npm yet.
 
 To build from source, install [Rust](https://rustup.rs/) 1.88 or newer, clone the repository, and run one of these:
 
