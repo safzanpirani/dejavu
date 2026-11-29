@@ -1226,4 +1226,61 @@ mod tests {
         );
         std::fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn settings_file_wiki_home_is_read_like_wiki_reads_it() {
+        let read = settings_wiki_home;
+        assert_eq!(read("WIKI_MODEL=x\nWIKI_HOME=~/w\n"), Some("~/w"));
+        assert_eq!(
+            read("  WIKI_HOME = \"/a b\"  \nWIKI_HOME=/later"),
+            Some("/a b")
+        );
+        assert_eq!(read("WIKI_HOME='/q'"), Some("/q"));
+        assert_eq!(read("# WIKI_HOME=/c\n#WIKI_HOME=/d"), None);
+        assert_eq!(read("WIKI_HOME=\nWIKI_HOME=/ignored"), None);
+        assert_eq!(read("WIKI_HOME_X=/y"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wiki_home_without_the_variable() {
+        let home = std::env::temp_dir().join(format!("dejavu-wiki-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let agent_wiki = home.join(".local/share/agent-wiki");
+        let wiki_memory = home.join(".local/share/wiki-memory/wiki");
+        assert_eq!(unset_wiki_home(&home, None), agent_wiki);
+        std::fs::create_dir_all(&wiki_memory).unwrap();
+        assert_eq!(unset_wiki_home(&home, None), wiki_memory);
+        std::fs::create_dir_all(&agent_wiki).unwrap();
+        assert_eq!(unset_wiki_home(&home, None), agent_wiki);
+        assert_eq!(
+            unset_wiki_home(&home, Some("WIKI_HOME=~/notes")),
+            home.join("notes")
+        );
+        assert_eq!(
+            unset_wiki_home(&home, Some("WIKI_HOME=/srv/wiki")),
+            PathBuf::from("/srv/wiki")
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_wiki_without_claude_memory_is_still_searched() {
+        let root = std::env::temp_dir().join(format!("dejavu-wiki-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pages = root.join("wiki/pages");
+        std::fs::create_dir_all(&pages).unwrap();
+        std::fs::write(
+            pages.join("backup.md"),
+            "---\ntitle: Backup\n---\nnightly\n",
+        )
+        .unwrap();
+        let missing = root.join("claude/projects").to_string_lossy().into_owned();
+        let pages = pages.to_string_lossy().into_owned();
+        let files = super::corpus(&missing, Some(&pages), &Disk).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].source, Source::Wiki);
+        assert!(super::corpus(&missing, None, &Disk).is_err());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
