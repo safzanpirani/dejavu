@@ -224,6 +224,8 @@ Memory search stays separate from transcript search. Memory files contain curate
 
 `memory search` and `memory embed` also read the agent wiki: every `*.md` page directly in `$WIKI_HOME/pages` (default `~/.local/share/agent-wiki/pages`). A wiki result has `source` `wiki` and project `wiki`, its `title` and `summary` stand in for `name` and `description`, and its `kind` is its type; text output names it `wiki:<slug>`. `-p` matches a page whose `scope` path (as written or as a Claude project key) contains the substring. When wiki pages and memory files both match, the wiki pages list first. A page is never read, searched, or sent when its frontmatter has a `gated` key in any spelling and with any value (`gated:`, `"gated":`, `{gated: no}`), when `DO NOT READ UNLESS` appears in its file name or anywhere in its frontmatter, or when its frontmatter is missing, never closes, or has a line that is not `key: value`, a list item, an indented continuation, a comment, or blank. Every page is read and checked on each sync, so a page gated in place loses its stored passages. The wiki's `index.md`, `log.md`, `SCHEMA.md`, and anything outside `pages/` (such as `inbox/`) are skipped too.
 
+[wiki-memory](https://github.com/safzanpirani/wiki-memory) writes these pages, and its README describes how the two tools work together. Its installer puts the wiki at `~/.local/share/wiki-memory/wiki`, so set `WIKI_HOME` to that path for dejavu to find the pages.
+
 #### Search memory by meaning
 
 Keyword search misses a note that uses other words than the query. With an embeddings API key stored, `memory search` also matches by meaning, so `storage is full` finds a note that only says "the root partition ran out of room".
