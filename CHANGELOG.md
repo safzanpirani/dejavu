@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.1
 
 - A `memory embed` or `memory search` that was killed or crashed no longer blocks embedding for 30 minutes. The next run sees that the process holding the embedding lock is gone and takes the lock over at once; it used to skip with "another dejavu process is embedding memory" until the lock expired.
 - Wiki pages are found on Windows when the store reports their paths with `/`. The page check compared them against a folder path joined with `\` and dropped every page.
