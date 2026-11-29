@@ -1079,9 +1079,10 @@ fn release_batch(database: &Connection, batch: &str, status: &str) -> Result<(),
 
 /// One process at a time moves the queue: the holder of this `memory_meta`
 /// row, whose value is `<expiry ms>:<pid>`. The holder renews it before each
-/// provider call and stops when it finds the lease gone; a crashed holder's
-/// lease simply expires. It outlasts the longest single call (a pool of keys
-/// that each time out).
+/// provider call and stops when it finds the lease gone. A holder that died
+/// without releasing it (killed, crashed) loses it to the next process at
+/// once; otherwise it expires. It outlasts the longest single call (a pool of
+/// keys that each time out).
 const LEASE_KEY: &str = "advance_lease";
 const LEASE_MS: i64 = 30 * 60 * 1000;
 const LEASE_HELD: &str = "another dejavu process is embedding memory; skipped";
@@ -1093,21 +1094,71 @@ fn wall_ms() -> i64 {
         .map_or(0, |elapsed| elapsed.as_millis() as i64)
 }
 
-/// Takes or renews the advance lease. False while another process holds a
-/// lease that has not expired. Wall-clock time, not `AdvanceOptions::now_ms`.
+/// Takes or renews the advance lease. False while another live process holds
+/// a lease that has not expired. Wall-clock time, not `AdvanceOptions::now_ms`.
 fn take_lease(database: &Connection) -> Result<bool, String> {
     let now = wall_ms();
     let owner = std::process::id().to_string();
-    database
+    let value = format!("{}:{owner}", now + LEASE_MS);
+    let taken = database
         .execute(
             "INSERT INTO memory_meta (key, value) VALUES (?1, ?2)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value
              WHERE CAST(memory_meta.value AS INTEGER) < ?3
                 OR substr(memory_meta.value, instr(memory_meta.value, ':') + 1) = ?4",
-            params![LEASE_KEY, format!("{}:{owner}", now + LEASE_MS), now, owner],
+            params![LEASE_KEY, value, now, owner],
+        )
+        .map_err(sql)?;
+    if taken == 1 {
+        return Ok(true);
+    }
+    // The index lives on this machine, so its holder's pid is a local process.
+    let Some(held) = meta_get(database, LEASE_KEY)? else {
+        return Ok(false);
+    };
+    let dead = held
+        .split_once(':')
+        .and_then(|(_, pid)| pid.parse::<u32>().ok())
+        .is_some_and(process_gone);
+    if !dead {
+        return Ok(false);
+    }
+    database
+        .execute(
+            "UPDATE memory_meta SET value = ?2 WHERE key = ?1 AND value = ?3",
+            params![LEASE_KEY, value, held],
         )
         .map(|changed| changed == 1)
         .map_err(sql)
+}
+
+/// Whether the system confirms that no local process has this id. Anything
+/// else (a live process, a failed or unrecognized probe) is false, so the
+/// lease then waits for its expiry as before.
+fn process_gone(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .env("LC_ALL", "C")
+            .output()
+            .is_ok_and(|output| {
+                !output.status.success()
+                    && String::from_utf8_lossy(&output.stderr).contains("No such process")
+            })
+    }
+    #[cfg(windows)]
+    {
+        std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output()
+            .is_ok_and(|output| {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                output.status.success()
+                    && stdout.contains("No tasks")
+                    && !stdout.contains(&format!("\"{pid}\""))
+            })
+    }
 }
 
 /// Renews the lease before a provider call. Only a lease this process still
@@ -2467,6 +2518,49 @@ mod tests {
             1
         );
         assert_eq!(meta_get(&database, LEASE_KEY).unwrap(), None);
+    }
+
+    /// A process that ends at once, and one that runs for about five seconds.
+    fn short_and_long_processes() -> (std::process::Command, std::process::Command) {
+        #[cfg(unix)]
+        let pair = {
+            let mut long = std::process::Command::new("sleep");
+            long.arg("5");
+            (std::process::Command::new("true"), long)
+        };
+        #[cfg(windows)]
+        let pair = {
+            let mut short = std::process::Command::new("cmd");
+            short.args(["/C", "exit"]);
+            let mut long = std::process::Command::new("ping");
+            long.args(["-n", "6", "127.0.0.1"])
+                .stdout(std::process::Stdio::null());
+            (short, long)
+        };
+        pair
+    }
+
+    #[test]
+    fn a_lease_left_by_a_killed_process_is_taken_at_once() {
+        let dir = TempDir::new("dejavu-embed-").unwrap();
+        let database = open(&dir);
+        let (mut short, mut long) = short_and_long_processes();
+        let mut gone = short.spawn().unwrap();
+        gone.wait().unwrap();
+        let lease = format!("{}:{}", wall_ms() + 60_000, gone.id());
+        meta_set(&database, LEASE_KEY, &lease).unwrap();
+        assert!(take_lease(&database).unwrap());
+        let owner = std::process::id().to_string();
+        let held = meta_get(&database, LEASE_KEY).unwrap().unwrap();
+        assert!(held.ends_with(&format!(":{owner}")));
+
+        // A live holder keeps it until it expires.
+        let mut alive = long.spawn().unwrap();
+        let lease = format!("{}:{}", wall_ms() + 60_000, alive.id());
+        meta_set(&database, LEASE_KEY, &lease).unwrap();
+        assert!(!take_lease(&database).unwrap());
+        alive.kill().unwrap();
+        alive.wait().unwrap();
     }
 
     #[test]

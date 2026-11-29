@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A `memory embed` or `memory search` that was killed or crashed no longer blocks embedding for 30 minutes. The next run sees that the process holding the embedding lock is gone and takes the lock over at once; it used to skip with "another dejavu process is embedding memory" until the lock expired.
+- Wiki pages are found on Windows when the store reports their paths with `/`. The page check compared them against a folder path joined with `\` and dropped every page.
+
 ## 0.7.0
 
 - `memory search` and `memory embed` find a [wiki-memory](https://github.com/safzanpirani/wiki-memory) wiki without `WIKI_HOME`. When the variable is unset, dejavu reads the `WIKI_HOME` line of wiki-memory's settings file (`$WIKI_CONFIG/env`, default `~/.config/wiki-memory/env`), then uses `~/.local/share/agent-wiki`, or `~/.local/share/wiki-memory/wiki` when only that one exists.
