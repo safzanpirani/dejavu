@@ -294,7 +294,7 @@ pub fn resume_command(source: TranscriptSource, path: &str) -> Option<String> {
     }
 }
 
-pub(crate) const INJECTED_PREFIXES: &[&str] = &[
+const INJECTED_PREFIXES: &[&str] = &[
     "# AGENTS.md instructions",
     "<INSTRUCTIONS>",
     "<environment_context>",

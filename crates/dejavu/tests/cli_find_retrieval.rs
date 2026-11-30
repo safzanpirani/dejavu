@@ -256,6 +256,10 @@ fn user_find_requires_every_term_before_the_cap() {
             &format!("decoy{i}.jsonl"),
             &[("assistant", "brass coral"); 3],
         );
+        write(
+            &format!("injected{i}.jsonl"),
+            &[("user", "\u{00a0}<system-reminder>brass coral"); 3],
+        );
     }
     write("split.jsonl", &[("user", "brass"), ("assistant", "coral")]);
     for extra in [&[][..], &["--no-index"]] {

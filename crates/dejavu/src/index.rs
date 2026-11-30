@@ -33,7 +33,7 @@ use std::time::Instant;
 /// (4: Droid skill notifications are cut from user text; 5: Droid and Codex
 /// compaction summaries are indexed; 7: rows carry `time_ms` for same-day order;
 /// 8: Claude `api-request-blob` rows are not messages).
-pub const SCHEMA_VERSION: i64 = 10;
+pub const SCHEMA_VERSION: i64 = 11;
 /// Bytes hashed at the start of each JSONL file to detect in-place rewrites versus appends.
 const HEAD_BYTES: u64 = 4096;
 /// Changed files are parsed in parallel in batches of at most this many files
@@ -703,6 +703,11 @@ fn decode(bytes: Vec<u8>) -> String {
     }
 }
 
+/// An empty indexed find-text override excludes injected rows without changing literal search.
+fn injected(role: &str, text: &str) -> bool {
+    role == "user" && !crate::find::is_real_user_prompt(text)
+}
+
 fn visible_rows(
     text: &str,
     source: TranscriptSource,
@@ -716,8 +721,10 @@ fn visible_rows(
             date: message.date.unwrap_or_else(|| file_date.to_string()),
             time_ms: message.time_ms.unwrap_or(0),
             project: compact_home(message.project.as_deref().unwrap_or(file_project)).to_string(),
+            find_text: message
+                .find_text
+                .or_else(|| injected(message.role, &message.text).then(String::new)),
             text: message.text,
-            find_text: message.find_text,
         })
         .collect()
 }
@@ -1309,7 +1316,7 @@ fn refresh_opencode_rows(
     let mut indexed = 0;
     {
         let mut insert = transaction
-            .prepare_cached("INSERT INTO message_rows (store, path, source, role, date, time_ms, project, key, text, legacy_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .prepare_cached("INSERT INTO message_rows (store, path, source, role, date, time_ms, project, key, text, legacy_message, find_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .map_err(sql_error)?;
         let mut remove = transaction
             .prepare_cached("DELETE FROM message_rows WHERE store = ? AND key = ?")
@@ -1355,7 +1362,8 @@ fn refresh_opencode_rows(
                     compact_home(project),
                     key,
                     row.text,
-                    row.legacy_message
+                    row.legacy_message,
+                    injected(role, &row.text).then_some("")
                 ])
                 .map_err(sql_error)?;
             indexed += 1;
@@ -1592,20 +1600,6 @@ impl IndexReader {
                 conditions.push_str(" AND EXISTS (SELECT 1 FROM message_rows activity WHERE activity.path = r.path AND (activity.date >= ? OR activity.date = ''))");
                 filter_values.push(SqlValue::Text(since.to_string()));
             }
-            conditions.push_str(" AND (r.role <> 'user' OR (");
-            for (i, prefix) in crate::find::INJECTED_PREFIXES.iter().enumerate() {
-                if i > 0 {
-                    conditions.push_str(" AND ");
-                }
-                conditions.push_str(
-                    "substr(ltrim(coalesce(r.find_text,r.text), char(9)||char(10)||char(13)||' '), 1, length(?)) <> ?",
-                );
-                filter_values.extend([
-                    SqlValue::Text((*prefix).to_string()),
-                    SqlValue::Text((*prefix).to_string()),
-                ]);
-            }
-            conditions.push_str("))");
         }
         let date_aggregate = if find_since.is_some() { "MAX" } else { "MIN" };
         let text = if find_since.is_some() {
