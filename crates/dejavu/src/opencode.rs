@@ -868,6 +868,29 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["Needle legacy", "Needle question", "Needle answer"]
         );
+        let loaded = crate::view::load_transcript_events(
+            &opencode_locator(&path, "ses_moved"),
+            TranscriptSource::Opencode,
+        )
+        .unwrap();
+        let mut dialogue = Vec::new();
+        for (i, event) in loaded.events.iter().enumerate() {
+            assert_eq!(event.index, Some(i));
+            match &event.body {
+                crate::view::EventBody::User { text }
+                | crate::view::EventBody::Assistant { text } => dialogue.push(text.as_str()),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            dialogue,
+            [
+                "Needle legacy",
+                "Needle question",
+                "Needle answer",
+                "Needle follow-up"
+            ]
+        );
         cleanup(&path);
     }
 
