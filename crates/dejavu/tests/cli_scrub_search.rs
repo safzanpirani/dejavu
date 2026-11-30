@@ -151,3 +151,39 @@ fn two_unicode_scalars_do_not_require_an_fts_trigram() {
         assert_eq!(hits[0]["count"], 1);
     }
 }
+
+#[test]
+fn direct_search_project_and_ranking_date_do_not_depend_on_snippet_count() {
+    let s = Store::new("snippet-metadata");
+    let dir = s.0.join(".claude/projects/demo");
+    let row = json!({"type":"user","message":{"role":"user","content":"needle"}});
+    for (name, date) in [("a", "2025-01-01"), ("b", "2026-01-01")] {
+        let mut dated = row.clone();
+        dated["cwd"] = json!("/work/actual");
+        dated["timestamp"] = json!(date);
+        fs::write(
+            dir.join(format!("{name}.jsonl")),
+            format!("{row}\n{dated}\n"),
+        )
+        .unwrap();
+    }
+    for snippets in ["1", "2", "3"] {
+        let hits = s.hits(
+            "needle",
+            "claude",
+            &[
+                "--no-index",
+                "-p",
+                "actual",
+                "-n",
+                "1",
+                "--snippets",
+                snippets,
+            ],
+        );
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0]["path"].as_str().unwrap().ends_with("b.jsonl"));
+        assert_eq!(hits[0]["date"], "2026-01-01");
+        assert_eq!(hits[0]["project"], "/work/actual");
+    }
+}

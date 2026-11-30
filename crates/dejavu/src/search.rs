@@ -396,44 +396,55 @@ pub fn search_sessions(
 
     let lowered = js_lower(needle).into_owned();
     let file_match = |store: &TranscriptStore, item: &FileMatchCount| {
-        let mut visible = Vec::new();
+        let mut snippets = Vec::new();
+        let mut project = None;
+        let mut date = None;
         backend.visit_lines(needle, &item.path, usize::MAX, &mut |line| {
+            let mut keep = |m: VisibleMessage| {
+                if project.is_none() {
+                    project = m.project.filter(|p| !p.is_empty());
+                }
+                if date.is_none() {
+                    date = m.date.filter(|d| !d.is_empty());
+                }
+                if snippets.len() < snippet_limit {
+                    snippets.push(TranscriptSnippet {
+                        role: m.role.to_string(),
+                        text: snippet_around(&m.text, needle),
+                    });
+                }
+            };
             if let Some(message) = extract_visible_message(line, store.source)
                 && on_or_after(message.date.as_deref(), since)
                 && js_lower(&message.text).contains(lowered.as_str())
             {
-                visible.push(message);
+                keep(message);
             } else if options.tools {
-                visible.extend(
-                    crate::view::line_tool_calls(line, store.source)
-                        .into_iter()
-                        .map(|call| VisibleMessage {
-                            role: "tool",
-                            text: call.text,
-                            find_text: None,
-                            date: call
-                                .timestamp
-                                .map(|stamp| js::prefix(&stamp, 10).to_string()),
-                            project: None,
-                            time_ms: None,
-                        })
-                        .filter(|call| {
-                            on_or_after(call.date.as_deref(), since)
-                                && js_lower(&call.text).contains(lowered.as_str())
-                        }),
-                );
+                crate::view::line_tool_calls(line, store.source)
+                    .into_iter()
+                    .map(|call| VisibleMessage {
+                        role: "tool",
+                        text: call.text,
+                        find_text: None,
+                        date: call
+                            .timestamp
+                            .map(|stamp| js::prefix(&stamp, 10).to_string()),
+                        project: None,
+                        time_ms: None,
+                    })
+                    .filter(|call| {
+                        on_or_after(call.date.as_deref(), since)
+                            && js_lower(&call.text).contains(lowered.as_str())
+                    })
+                    .for_each(keep);
             }
-            visible.len() < snippet_limit
+            snippets.len() < snippet_limit || project.is_none() || date.is_none()
         });
-        visible.truncate(snippet_limit);
-        if visible.is_empty() {
+        if snippets.is_empty() {
             return None;
         }
-        let project = match visible
-            .iter()
-            .find_map(|m| m.project.as_deref().filter(|p| !p.is_empty()))
-        {
-            Some(project) => compact_home(project).to_string(),
+        let project = match project {
+            Some(project) => compact_home(&project).to_string(),
             None => compact_home(&backend.read_project(&item.path, store.source)).to_string(),
         };
         if !in_project(&project, store.source) {
@@ -443,18 +454,9 @@ pub fn search_sessions(
             source: store.source,
             path: item.path.clone(),
             count: item.count,
-            date: visible
-                .iter()
-                .find_map(|m| m.date.clone().filter(|d| !d.is_empty()))
-                .unwrap_or_else(|| date_from_path(&item.path)),
+            date: date.unwrap_or_else(|| date_from_path(&item.path)),
             project,
-            snippets: visible
-                .iter()
-                .map(|message| TranscriptSnippet {
-                    role: message.role.to_string(),
-                    text: snippet_around(&message.text, needle),
-                })
-                .collect(),
+            snippets,
         })
     };
     // Raw matches may be invisible; visit files in rank order until enough are eligible.
