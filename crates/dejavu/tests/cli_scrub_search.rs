@@ -96,3 +96,30 @@ fn scrub_reindexes_opencode_even_with_unchanged_cursors() {
         store.check_scrub(&format!("opencode://{}#ses", path.display()), "opencode");
     }
 }
+
+#[test]
+fn tool_search_limits_visible_snippets_not_raw_lines_or_files() {
+    let store = Store::new("snippets");
+    let dir = store.0.join(".claude/projects/demo");
+    let hidden = json!({"type":"api-request-blob","message":{"role":"user","content":"needle"}});
+    let visible = json!({"type":"user","message":{"role":"user","content":"needle"}});
+    let prefix = format!("{hidden}\n").repeat(21);
+    for i in 0..5 {
+        fs::write(
+            dir.join(format!("hidden{i}.jsonl")),
+            format!("{prefix}{prefix}"),
+        )
+        .unwrap();
+    }
+    fs::write(dir.join("found.jsonl"), format!("{prefix}{visible}\n")).unwrap();
+    for snippets in ["1", "2", "3"] {
+        let hits = store.hits(
+            "needle",
+            "claude",
+            &["--tools", "--snippets", snippets, "-n", "1"],
+        );
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0]["path"].as_str().unwrap().ends_with("found.jsonl"));
+        assert_eq!(hits[0]["count"], 22);
+    }
+}

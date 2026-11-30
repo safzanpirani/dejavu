@@ -391,48 +391,40 @@ pub fn search_sessions(
         if let Some(since) = since {
             counts.retain(|item| !written_before(&item.path, since));
         }
-        if project.is_none() {
-            counts.truncate(cap);
-        }
         scan(Vec::new(), false, counts, None)
     })?;
 
     let lowered = js_lower(needle).into_owned();
     let file_match = |store: &TranscriptStore, item: &FileMatchCount| {
         let mut visible = Vec::new();
-        backend.visit_lines(
-            needle,
-            &item.path,
-            snippet_limit.saturating_mul(20),
-            &mut |line| {
-                if let Some(message) = extract_visible_message(line, store.source)
-                    && on_or_after(message.date.as_deref(), since)
-                    && js_lower(&message.text).contains(lowered.as_str())
-                {
-                    visible.push(message);
-                } else if options.tools {
-                    visible.extend(
-                        crate::view::line_tool_calls(line, store.source)
-                            .into_iter()
-                            .map(|call| VisibleMessage {
-                                role: "tool",
-                                text: call.text,
-                                find_text: None,
-                                date: call
-                                    .timestamp
-                                    .map(|stamp| js::prefix(&stamp, 10).to_string()),
-                                project: None,
-                                time_ms: None,
-                            })
-                            .filter(|call| {
-                                on_or_after(call.date.as_deref(), since)
-                                    && js_lower(&call.text).contains(lowered.as_str())
-                            }),
-                    );
-                }
-                visible.len() < snippet_limit
-            },
-        );
+        backend.visit_lines(needle, &item.path, usize::MAX, &mut |line| {
+            if let Some(message) = extract_visible_message(line, store.source)
+                && on_or_after(message.date.as_deref(), since)
+                && js_lower(&message.text).contains(lowered.as_str())
+            {
+                visible.push(message);
+            } else if options.tools {
+                visible.extend(
+                    crate::view::line_tool_calls(line, store.source)
+                        .into_iter()
+                        .map(|call| VisibleMessage {
+                            role: "tool",
+                            text: call.text,
+                            find_text: None,
+                            date: call
+                                .timestamp
+                                .map(|stamp| js::prefix(&stamp, 10).to_string()),
+                            project: None,
+                            time_ms: None,
+                        })
+                        .filter(|call| {
+                            on_or_after(call.date.as_deref(), since)
+                                && js_lower(&call.text).contains(lowered.as_str())
+                        }),
+                );
+            }
+            visible.len() < snippet_limit
+        });
         visible.truncate(snippet_limit);
         if visible.is_empty() {
             return None;
@@ -465,9 +457,7 @@ pub fn search_sessions(
                 .collect(),
         })
     };
-    // Each store's files in rank order until `cap` of them match. A project is known only
-    // after reading a file, so with --project later files are read in rounds until the
-    // store has `cap` matches or runs out; without it, one round covers the capped list.
+    // Raw matches may be invisible; visit files in rank order until enough are eligible.
     let mut file_matches: Vec<Vec<StoreSearchMatch>> = scans.iter().map(|_| Vec::new()).collect();
     let mut next = vec![0usize; scans.len()];
     loop {
@@ -490,9 +480,6 @@ pub fn search_sessions(
         })?;
         for ((at, _, _), found) in tasks.iter().zip(found) {
             file_matches[*at].extend(found);
-        }
-        if project.is_none() {
-            break;
         }
     }
 
