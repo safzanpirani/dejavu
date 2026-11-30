@@ -579,7 +579,7 @@ pub fn refresh_transcript_index(
     let mut skipped = Vec::new();
     for store in stores {
         let outcome = match store.kind {
-            StoreKind::Sqlite => refresh_opencode_store(&database, store),
+            StoreKind::Sqlite => refresh_opencode_store(&database, store, None),
             StoreKind::Jsonl => refresh_jsonl_store(&database, store, max_parallel),
         };
         match outcome {
@@ -752,7 +752,7 @@ fn parse_file(
         });
     }
     if let Some(previous) = previous
-        && size as i64 >= previous.size
+        && size as i64 > previous.size
         && previous.indexed_bytes <= size as i64
     {
         let head = if previous.head_bytes > 0 {
@@ -1077,6 +1077,40 @@ struct OpenCodePartRow {
     text: String,
 }
 
+/// Drop JSONL checkpoints so the next refresh rereads the file. OpenCode has
+/// store-wide checkpoints, so replace just this session without moving them.
+pub(crate) fn repair_scrubbed_locator(
+    locator: &str,
+    source: TranscriptSource,
+) -> Result<(), String> {
+    let index = default_index_path();
+    if !std::path::Path::new(&index)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
+    let database = open_index(&index)?;
+    if source == TranscriptSource::Opencode {
+        let loc = crate::opencode::parse_opencode_locator(locator)?;
+        let store = TranscriptStore {
+            source,
+            kind: StoreKind::Sqlite,
+            path: loc.database_path,
+        };
+        refresh_opencode_store(&database, &store, Some(&loc.session_id))?;
+    } else {
+        let path = crate::paths::resolve(locator);
+        let tx = database.unchecked_transaction().map_err(sql_error)?;
+        tx.execute("DELETE FROM files WHERE path = ?", [&path])
+            .map_err(sql_error)?;
+        tx.execute("DELETE FROM message_rows WHERE path = ?", [&path])
+            .map_err(sql_error)?;
+        tx.commit().map_err(sql_error)?;
+    }
+    Ok(())
+}
+
 /// v2 rows are keyed by message id under this prefix. A session that first appears in session_message
 /// drops its earlier legacy rows, which carry bare part ids.
 const V2_KEY_PREFIX: &str = "v2:";
@@ -1084,68 +1118,98 @@ const V2_KEY_PREFIX: &str = "v2:";
 fn refresh_opencode_store(
     database: &Connection,
     store: &TranscriptStore,
+    session: Option<&str>,
 ) -> Result<(usize, usize), String> {
     let source = open_opencode_database(&store.path)?;
     let schema = opencode_schema(&source)?;
+    let transaction = database.unchecked_transaction().map_err(sql_error)?;
+    if let Some(id) = session {
+        transaction
+            .execute(
+                "DELETE FROM message_rows WHERE path = ?",
+                [opencode_locator(&store.path, id)],
+            )
+            .map_err(sql_error)?;
+    }
     let mut indexed = 0;
     if schema.v2 {
+        let changed = if session.is_some() {
+            "sm.session_id = ?1"
+        } else {
+            "(sm.time_updated > ?1 OR (sm.time_updated = ?1 AND sm.id > ?2))"
+        };
         let sql = format!(
             "SELECT sm.id AS part_id, sm.time_updated, s.id AS session_id, s.directory, s.title, s.time_updated AS session_updated,
              sm.type AS role, {OPENCODE_V2_TEXT} AS text
       FROM {OPENCODE_V2_FROM}
       JOIN session_v2 s ON s.id = sm.session_id
-      WHERE (sm.time_updated > ?1 OR (sm.time_updated = ?1 AND sm.id > ?2)) AND {OPENCODE_V2_VISIBLE}
+      WHERE {changed} AND {OPENCODE_V2_VISIBLE}
       ORDER BY sm.time_updated, sm.id, item.key"
         );
         indexed += refresh_opencode_rows(
-            database,
+            &transaction,
             store,
             &format!("{}#session_message", store.path),
             V2_KEY_PREFIX,
             &source,
             &sql,
+            session,
         )?;
     }
     // Text parts are re-read whenever OpenCode touches them, so streamed parts converge once they finish.
     if schema.legacy {
+        let changed = if session.is_some() {
+            "p.session_id = ?1"
+        } else {
+            "(p.time_updated > ?1 OR (p.time_updated = ?1 AND p.id > ?2))"
+        };
         let sql = format!(
             "SELECT p.id AS part_id, p.time_updated, s.id AS session_id, s.directory, s.title, s.time_updated AS session_updated,
              json_extract(m.data, '$.role') AS role, json_extract(p.data, '$.text') AS text
       FROM part p
       JOIN message m ON m.id = p.message_id
       JOIN session s ON s.id = p.session_id
-      WHERE (p.time_updated > ?1 OR (p.time_updated = ?1 AND p.id > ?2))
+      WHERE {changed}
         AND json_extract(p.data, '$.type') = 'text'
         {}
       ORDER BY p.time_updated, p.id",
             legacy_only_clause(schema, "p.session_id")
         );
-        indexed += refresh_opencode_rows(database, store, &store.path, "", &source, &sql)?;
+        indexed +=
+            refresh_opencode_rows(&transaction, store, &store.path, "", &source, &sql, session)?;
     }
+    transaction.commit().map_err(sql_error)?;
     Ok((indexed, 0))
 }
 
 fn refresh_opencode_rows(
-    database: &Connection,
+    transaction: &Connection,
     store: &TranscriptStore,
     cursor_key: &str,
     key_prefix: &str,
     source: &Connection,
     sql: &str,
+    session: Option<&str>,
 ) -> Result<usize, String> {
-    let cursor: (SqlValue, SqlValue) = database
-        .query_row(
-            "SELECT time_updated, part_id FROM opencode_cursors WHERE store = ?",
-            [cursor_key],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(sql_error)?
-        .unwrap_or((SqlValue::Integer(-1), SqlValue::Text(String::new())));
+    let cursor: (SqlValue, SqlValue);
+    let parameters: &[&dyn rusqlite::ToSql] = if let Some(id) = &session {
+        &[id]
+    } else {
+        cursor = transaction
+            .query_row(
+                "SELECT time_updated, part_id FROM opencode_cursors WHERE store = ?",
+                [cursor_key],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error)?
+            .unwrap_or((SqlValue::Integer(-1), SqlValue::Text(String::new())));
+        &[&cursor.0, &cursor.1]
+    };
     let rows: Vec<OpenCodePartRow> = {
         let mut statement = source.prepare(sql).map_err(sql_error)?;
         statement
-            .query_map(params![cursor.0, cursor.1], |row| {
+            .query_map(parameters, |row| {
                 let text = |index: usize| -> rusqlite::Result<String> {
                     Ok(match row.get_ref(index)? {
                         ValueRef::Null => String::new(),
@@ -1170,7 +1234,6 @@ fn refresh_opencode_rows(
     let Some(last) = rows.last() else {
         return Ok(0);
     };
-    let transaction = database.unchecked_transaction().map_err(sql_error)?;
     let mut indexed = 0;
     {
         let mut insert = transaction
@@ -1227,14 +1290,15 @@ fn refresh_opencode_rows(
                 .map_err(sql_error)?;
             indexed += 1;
         }
-        transaction
+        if session.is_none() {
+            transaction
             .execute(
                 "INSERT OR REPLACE INTO opencode_cursors (store, time_updated, part_id) VALUES (?, ?, ?)",
                 params![cursor_key, last.time_updated, last.part_id_value],
             )
             .map_err(sql_error)?;
+        }
     }
-    transaction.commit().map_err(sql_error)?;
     Ok(indexed)
 }
 

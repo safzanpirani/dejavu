@@ -1,0 +1,96 @@
+//! Search must follow the live transcript, not its pre-scrub index or backup.
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+struct Store(PathBuf);
+impl Store {
+    fn new(kind: &str) -> Self {
+        let root =
+            std::env::temp_dir().join(format!("dejavu-scrub-search-{}-{kind}", std::process::id()));
+        fs::create_dir_all(root.join(".claude/projects/demo")).unwrap();
+        Self(root)
+    }
+    fn run(&self, args: &[&str]) -> Value {
+        let output = Command::new(env!("CARGO_BIN_EXE_dejavu"))
+            .env("HOME", &self.0)
+            .env("CLAUDE_CONFIG_DIR", self.0.join(".claude"))
+            .env("OPENCODE_DB", self.0.join("oc.db"))
+            .env("DEJAVU_INDEX_PATH", self.0.join("index.db"))
+            .env("DEJAVU_NO_UPDATE_CHECK", "1")
+            .args(args)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+    fn hits(&self, term: &str, source: &str, flags: &[&str]) -> Vec<Value> {
+        let mut args = vec!["search", term, "-s", source];
+        args.extend(flags);
+        self.run(&args)["matches"].as_array().unwrap().clone()
+    }
+    fn check_scrub(&self, locator: &str, source: &str) {
+        assert_eq!(self.hits("oldmarker", source, &[]).len(), 1);
+        let result = self.run(&[
+            "scrub",
+            locator,
+            "--pattern",
+            "oldmarker",
+            "--placeholder",
+            "newreplacementmarker",
+        ]);
+        assert!(Path::new(result["backup"].as_str().unwrap()).is_file());
+        assert!(self.hits("oldmarker", source, &[]).is_empty());
+        let hits = self.hits("newreplacementmarker", source, &[]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["count"], 1);
+    }
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn scrub_reindexes_jsonl_with_unchanged_head_and_larger_replacement() {
+    let store = Store::new("claude");
+    let path = store.0.join(".claude/projects/demo/session.jsonl");
+    let first =
+        json!({"uuid":"a","type":"user","message":{"role":"user","content":"x".repeat(5000)}});
+    let last = json!({"uuid":"b","parentUuid":"a","type":"assistant","message":{"role":"assistant","content":"oldmarker"}});
+    fs::write(&path, format!("{first}\n{last}\n")).unwrap();
+    store.check_scrub(path.to_str().unwrap(), "claude");
+}
+
+#[test]
+fn scrub_reindexes_opencode_even_with_unchanged_cursors() {
+    for version in ["legacy", "v2"] {
+        let store = Store::new(version);
+        let path = store.0.join("oc.db");
+        let db = Connection::open(&path).unwrap();
+        db.execute_batch(if version == "v2" { r#"
+            CREATE TABLE session_v2(id TEXT PRIMARY KEY,directory TEXT,title TEXT,time_updated INTEGER);
+            CREATE TABLE session_message(id TEXT PRIMARY KEY,session_id TEXT,type TEXT,seq INTEGER,time_created INTEGER,time_updated INTEGER,data TEXT);
+            INSERT INTO session_v2 VALUES('ses','/work','title',1);
+            INSERT INTO session_message VALUES('msg','ses','user',1,1,1,'{"text":"oldmarker"}');"#
+        } else { r#"
+            CREATE TABLE session(id TEXT PRIMARY KEY,directory TEXT,title TEXT,time_updated INTEGER);
+            CREATE TABLE message(id TEXT PRIMARY KEY,session_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+            CREATE TABLE part(id TEXT PRIMARY KEY,session_id TEXT,message_id TEXT,time_created INTEGER,time_updated INTEGER,data TEXT);
+            INSERT INTO session VALUES('ses','/work','title',1);
+            INSERT INTO message VALUES('msg','ses',1,1,'{"role":"user"}');
+            INSERT INTO part VALUES('prt','ses','msg',1,1,'{"type":"text","text":"oldmarker"}');"# }).unwrap();
+        drop(db);
+        store.check_scrub(&format!("opencode://{}#ses", path.display()), "opencode");
+    }
+}

@@ -85,7 +85,12 @@ fn now_seconds() -> u64 {
 
 /// `scrubTranscript(locator, options)`.
 pub fn scrub_transcript(locator: &str, options: &ScrubOptions) -> Result<ScrubResult, String> {
-    scrub_transcript_at(locator, options, now_seconds())
+    let result = scrub_transcript_at(locator, options, now_seconds())?;
+    if !result.dry_run {
+        crate::index::repair_scrubbed_locator(locator, result.source)
+            .map_err(|e| format!("scrub finished, but search index repair failed: {e}"))?;
+    }
+    Ok(result)
 }
 
 /// [`scrub_transcript`] with the backup suffix's epoch seconds given.
