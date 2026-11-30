@@ -407,6 +407,13 @@ pub fn search_sessions(
                 if date.is_none() {
                     date = m.date.filter(|d| !d.is_empty());
                 }
+                if m.role == "tool" {
+                    // Tool events need not carry a cwd or timestamp. Resolve
+                    // missing metadata from the transcript header/path, not
+                    // from an unbounded search for a later dialogue match.
+                    project.get_or_insert_with(|| backend.read_project(&item.path, store.source));
+                    date.get_or_insert_with(|| date_from_path(&item.path));
+                }
                 if snippets.len() < snippet_limit {
                     snippets.push(TranscriptSnippet {
                         role: m.role.to_string(),
@@ -1088,6 +1095,55 @@ mod tests {
             run(Some("want")),
             (vec!["/claude/f06.jsonl".to_string()], 10)
         );
+    }
+
+    #[test]
+    fn tool_only_direct_search_stops_after_enough_snippets() {
+        struct ToolOnly;
+        impl Backend for ToolOnly {
+            fn discover_stores(&self, _: SourceSelector) -> Vec<TranscriptStore> {
+                vec![jsonl(TranscriptSource::Claude, "/claude")]
+            }
+            fn index_path(&self) -> Option<String> {
+                None
+            }
+            fn count_files(
+                &self,
+                _: &[&str],
+                _: &str,
+                _: TranscriptSource,
+                _: usize,
+            ) -> Result<Vec<Vec<FileMatchCount>>, String> {
+                Ok(vec![vec![FileMatchCount {
+                    path: "/claude/2026-09-01/session.jsonl".into(),
+                    count: 1000,
+                }]])
+            }
+            fn read_project(&self, _: &str, _: TranscriptSource) -> String {
+                "/work/tools".into()
+            }
+            fn visit_lines(&self, _: &str, _: &str, _: usize, visit: &mut dyn FnMut(&str) -> bool) {
+                let line = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"Read","input":{"path":"needle"}}]}}"#;
+                assert!(visit(line));
+                assert!(!visit(line), "scanned beyond the second tool snippet");
+            }
+        }
+        let result = search_sessions(
+            "needle",
+            SearchOptions {
+                tools: true,
+                snippets: 2,
+                project: Some("work/tools".into()),
+                ..Default::default()
+            },
+            &ToolOnly,
+        )
+        .unwrap();
+        let hit = &result.matches[0];
+        assert_eq!(hit.snippets.len(), 2);
+        assert_eq!(hit.project, "/work/tools");
+        assert_eq!(hit.date, date_from_path(&hit.path));
+        assert_eq!(hit.count, 1000);
     }
 
     #[test]
