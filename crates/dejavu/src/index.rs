@@ -675,6 +675,7 @@ struct Row {
 enum Parsed {
     Replace {
         size: u64,
+        consumed: u64,
         mtime: f64,
         head: String,
         head_bytes: u64,
@@ -749,6 +750,7 @@ fn parse_file(
         let rows = visible_rows(&text, source, &project, &file_date);
         return Ok(Parsed::Replace {
             size,
+            consumed: size,
             mtime,
             head: String::new(),
             head_bytes: 0,
@@ -766,40 +768,56 @@ fn parse_file(
             String::new()
         };
         if head == previous.head {
-            let tail = decode_tail(read_range(path, previous.indexed_bytes as u64, None)?);
-            // Only consume through the last newline so a half-written trailing line is picked up next time.
-            let complete = match tail.rfind('\n') {
-                Some(end) => &tail[..=end],
-                None => "",
-            };
-            let rows = visible_rows(complete, source, &previous.project, &file_date);
+            let start = previous.indexed_bytes as u64;
+            let mut tail = read_range(path, start, Some(size - start))?;
+            let consumed = truncate_incomplete_record(&mut tail);
+            let rows = visible_rows(&decode_tail(tail), source, &previous.project, &file_date);
             return Ok(Parsed::Append {
                 previous: previous.clone(),
                 size,
                 mtime,
-                consumed: complete.len() as u64,
+                consumed,
                 rows,
             });
         }
     }
-    let bytes = std::fs::read(path).map_err(|error| fs_error(&error, "open", path))?;
+    let mut bytes = read_range(path, 0, Some(size))?;
     let head_bytes = HEAD_BYTES.min(size);
     let head = if head_bytes > 0 {
         bun_hash(&bytes[..(head_bytes as usize).min(bytes.len())])
     } else {
         String::new()
     };
+    let consumed = truncate_incomplete_record(&mut bytes);
     let text = decode(bytes);
     let project = project_from_transcript_text(path, source, &text);
     let rows = visible_rows(&text, source, &project, &file_date);
     Ok(Parsed::Replace {
         size,
+        consumed,
         mtime,
         head,
         head_bytes,
         project,
         rows,
     })
+}
+
+/// Last raw byte offset safe to checkpoint. A complete JSON value at EOF is
+/// a record too; a writer may finish its newline in a later append.
+fn truncate_incomplete_record(bytes: &mut Vec<u8>) -> u64 {
+    if !bytes.ends_with(b"\n") {
+        let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let last = &bytes[start..];
+        if serde_json::from_slice::<serde::de::IgnoredAny>(
+            last.strip_prefix(b"\xef\xbb\xbf").unwrap_or(last),
+        )
+        .is_err()
+        {
+            bytes.truncate(start);
+        }
+    }
+    bytes.len() as u64
 }
 
 /// A file slice's `.text()`: lossy UTF-8 (a slice that starts mid-file keeps a BOM-like prefix only at offset 0).
@@ -986,6 +1004,7 @@ fn write_batch<'a>(
             match parsed {
                 Parsed::Replace {
                     size,
+                    consumed,
                     mtime,
                     head,
                     head_bytes,
@@ -1004,7 +1023,7 @@ fn write_batch<'a>(
                             size as i64,
                             js_number(mtime),
                             rows.len() as i64,
-                            size as i64,
+                            consumed as i64,
                             head_bytes as i64,
                             head,
                             project
@@ -2076,6 +2095,34 @@ mod tests {
         assert_eq!(counts("alpha beta", &stores, &index), [1]);
         assert!(counts("alpha  beta", &stores, &index).is_empty());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn initial_partial_record_resumes_at_raw_bytes() {
+        use std::io::Write;
+        let root = temp_root("first-partial");
+        let stores = [store(TranscriptSource::Claude, StoreKind::Jsonl, &root)];
+        let index = format!("{root}/cache.sqlite");
+        let path = format!("{root}/test.jsonl");
+        let first = claude_line("user", "first marker");
+        let last = claude_line("assistant", "😀 second marker");
+        let split = last.find('😀').unwrap() + 2;
+        let mut bytes = format!("{first}\n").into_bytes();
+        bytes.extend_from_slice(&last.as_bytes()[..split]);
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(refresh(&stores, &index).messages, 1);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&last.as_bytes()[split..])
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(refresh(&stores, &index).messages, 2);
+            assert_eq!(counts("first marker", &stores, &index), [1]);
+            assert_eq!(counts("😀 second marker", &stores, &index), [1]);
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
