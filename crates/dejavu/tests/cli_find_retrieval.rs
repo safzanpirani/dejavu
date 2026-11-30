@@ -235,3 +235,45 @@ fn mixed_terms_check_short_terms_before_capping_long_term_candidates() {
     let short = fixture.run(&["find", "rg", "--source", "codex", "--json"]);
     assert_eq!(short["hits"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn user_find_requires_every_term_before_the_cap() {
+    let f = Fixture::new();
+    let dir = f.0.join("claude/projects/demo");
+    let write = |name: &str, messages: &[(&str, &str)]| {
+        std::fs::write(
+            dir.join(name),
+            messages
+                .iter()
+                .map(|(role, text)| claude(role, text, "2026-09-01"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+    };
+    for i in 0..45 {
+        write(
+            &format!("decoy{i}.jsonl"),
+            &[("assistant", "brass coral"); 3],
+        );
+    }
+    write("split.jsonl", &[("user", "brass"), ("assistant", "coral")]);
+    for extra in [&[][..], &["--no-index"]] {
+        let mut args = vec!["find", "brass", "coral", "--user", "-s", "claude", "--json"];
+        args.extend(extra);
+        let none = f.run(&args);
+        assert_eq!(none["hits"], json!([]));
+        assert_eq!(none["requiredTerms"], json!(["brass", "coral"]));
+        write("real.jsonl", &[("user", "brass"), ("user", "coral")]);
+        let result = f.run(&args);
+        assert_eq!(result["truncated"], false);
+        assert_eq!(result["hits"].as_array().unwrap().len(), 1);
+        assert!(
+            result["hits"][0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("real.jsonl")
+        );
+        std::fs::remove_file(dir.join("real.jsonl")).unwrap();
+    }
+}

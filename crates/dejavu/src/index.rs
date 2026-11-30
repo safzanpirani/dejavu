@@ -1467,6 +1467,7 @@ impl IndexReader {
         stores: &[TranscriptStore],
         project: Option<&str>,
         since: Option<&str>,
+        user_only: bool,
     ) -> Result<Vec<GroupedRow>, String> {
         self.grouped_filtered(
             query,
@@ -1475,7 +1476,7 @@ impl IndexReader {
             TieBreak::Date,
             None,
             project,
-            Some(since),
+            Some((since, user_only)),
         )
     }
 
@@ -1489,7 +1490,7 @@ impl IndexReader {
         message_since: Option<&str>,
         project: Option<&str>,
         // Find's eligibility rules (no subagents or injected user turns) and its activity cutoff.
-        find_since: Option<Option<&str>>,
+        find_since: Option<(Option<&str>, bool)>,
     ) -> Result<Vec<GroupedRow>, String> {
         if js::len(query) < 3 || stores.is_empty() {
             return Ok(Vec::new());
@@ -1511,7 +1512,10 @@ impl IndexReader {
             let project = js_lower(compact_home(project)).into_owned();
             filter_values.extend([SqlValue::Text(project.clone()), SqlValue::Text(project)]);
         }
-        if let Some(since) = find_since {
+        if let Some((since, user_only)) = find_since {
+            if user_only {
+                conditions.push_str(" AND r.role = 'user'");
+            }
             conditions.push_str(" AND instr(replace(r.path, char(92), '/'), '/subagents/') = 0");
             if let Some(since) = since {
                 conditions.push_str(" AND EXISTS (SELECT 1 FROM message_rows activity WHERE activity.path = r.path AND (activity.date >= ? OR activity.date = ''))");

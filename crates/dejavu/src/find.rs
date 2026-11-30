@@ -598,6 +598,7 @@ pub fn find_sessions(
                         &indexed_stores,
                         options.project.as_deref(),
                         since_date.as_deref(),
+                        options.user_only,
                     )?
                 } else {
                     Vec::new()
@@ -633,6 +634,7 @@ pub fn find_sessions(
                         &paths,
                         &mut |path, role, text, date| {
                             if (role == "user" && !is_real_user_prompt(text))
+                                || (options.user_only && role != "user")
                                 || !matches!(role, "user" | "assistant")
                                 || !js_lower(text).contains(js_lower(term).as_ref())
                             {
@@ -756,6 +758,7 @@ pub fn find_sessions(
                     let mut count = 0;
                     let mut consider = |role: &str, text: &str| {
                         if (role != "user" || is_real_user_prompt(text))
+                            && (!options.user_only || role == "user")
                             && js_lower(text).contains(js_lower(term).as_ref())
                         {
                             count += 1;
@@ -795,6 +798,42 @@ pub fn find_sessions(
                     }
                 }
                 batches.push(batch(term_index, rows, matches, false, None));
+            }
+        }
+        if options.user_only {
+            for batch in batches.iter_mut().filter(|b| !b.from_index) {
+                let term = &cleaned[batch.term_index];
+                let lower = js_lower(term);
+                let eligible = |text: &str| {
+                    is_real_user_prompt(text) && js_lower(text).contains(lower.as_ref())
+                };
+                batch.rows.retain_mut(|(path, count)| {
+                    *count = 0;
+                    if store.kind == StoreKind::Sqlite {
+                        if let Ok(messages) = backend.load_messages(path, store.source) {
+                            *count = messages
+                                .iter()
+                                .filter(|m| {
+                                    m.role == "user"
+                                        && m.content
+                                            .iter()
+                                            .filter_map(RecallBlock::text)
+                                            .any(&eligible)
+                                })
+                                .count();
+                        }
+                    } else {
+                        backend.visit_lines(term, path, usize::MAX, &mut |line| {
+                            if extract_visible_message(line, store.source)
+                                .is_some_and(|m| m.role == "user" && eligible(&m.text))
+                            {
+                                *count += 1;
+                            }
+                            true
+                        });
+                    }
+                    *count > 0
+                });
             }
         }
         let elapsed = begun.elapsed().as_millis() as u64;
@@ -955,6 +994,9 @@ pub fn find_sessions(
                 Some(c)
             })
             .collect();
+    }
+    if options.user_only {
+        candidates.retain(|c| c.raw_counts.len() == cleaned.len());
     }
     // Rank balanced multi-term relevance above one-term spam.
     candidates.sort_by(|a, b| {
@@ -1126,13 +1168,17 @@ pub fn find_sessions(
             .then_with(|| b.score.cmp(&a.score))
             .then_with(|| locale_compare(&b.date, &a.date))
     });
-    let required_terms: Vec<String> = match hits.first() {
-        Some(first) => cleaned
-            .iter()
-            .filter(|t| matched(first, t))
-            .cloned()
-            .collect(),
-        None => Vec::new(),
+    let required_terms: Vec<String> = if options.user_only {
+        cleaned.clone()
+    } else {
+        match hits.first() {
+            Some(first) => cleaned
+                .iter()
+                .filter(|t| matched(first, t))
+                .cloned()
+                .collect(),
+            None => Vec::new(),
+        }
     };
     let strict: Vec<FindHit> = hits
         .into_iter()
