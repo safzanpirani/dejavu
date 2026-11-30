@@ -399,19 +399,27 @@ pub fn search_sessions(
         let mut snippets = Vec::new();
         let mut project = None;
         let mut date = None;
+        let mut need_matching_cwd = false;
         backend.visit_lines(needle, &item.path, usize::MAX, &mut |line| {
             let mut keep = |m: VisibleMessage| {
-                if project.is_none() {
-                    project = m.project.filter(|p| !p.is_empty());
+                if let Some(cwd) = m.project.filter(|p| !p.is_empty())
+                    && (project.is_none()
+                        || (need_matching_cwd && in_project(compact_home(&cwd), store.source)))
+                {
+                    project = Some(cwd);
+                    need_matching_cwd = false;
                 }
                 if date.is_none() {
                     date = m.date.filter(|d| !d.is_empty());
                 }
                 if m.role == "tool" {
-                    // Tool events need not carry a cwd or timestamp. Resolve
-                    // missing metadata from the transcript header/path, not
-                    // from an unbounded search for a later dialogue match.
-                    project.get_or_insert_with(|| backend.read_project(&item.path, store.source));
+                    // A matching header/path is sufficient. A nonmatching
+                    // fallback is provisional: a later dialogue hit may carry the requested cwd.
+                    if project.is_none() {
+                        let fallback = backend.read_project(&item.path, store.source);
+                        need_matching_cwd = !in_project(compact_home(&fallback), store.source);
+                        project = Some(fallback);
+                    }
                     date.get_or_insert_with(|| date_from_path(&item.path));
                 }
                 if snippets.len() < snippet_limit {
@@ -445,7 +453,10 @@ pub fn search_sessions(
                     })
                     .for_each(keep);
             }
-            snippets.len() < snippet_limit || project.is_none() || date.is_none()
+            snippets.len() < snippet_limit
+                || project.is_none()
+                || date.is_none()
+                || need_matching_cwd
         });
         if snippets.is_empty() {
             return None;
@@ -1144,6 +1155,45 @@ mod tests {
         assert_eq!(hit.project, "/work/tools");
         assert_eq!(hit.date, date_from_path(&hit.path));
         assert_eq!(hit.count, 1000);
+    }
+
+    #[test]
+    fn tool_first_direct_search_uses_later_matching_dialogue_project() {
+        let fake = Fake {
+            stores: vec![jsonl(TranscriptSource::Claude, "/claude")],
+            counts: Box::new(|_, _| {
+                vec![FileMatchCount {
+                    path: "/claude/elsewhere/s.jsonl".into(),
+                    count: 3,
+                }]
+            }),
+            lines: Box::new(|_, _| {
+                vec![
+                r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"Read","input":{"path":"needle"}}]}}"#.into(),
+                line("user","user","2026-09-01",Some("/other"),"needle"),
+                line("user","user","2026-09-02",Some("/work"),"needle"),
+            ]
+            }),
+            opencode: Box::new(|_| Ok(Vec::new())),
+        };
+        for snippets in [1, 2, 3] {
+            let result = search_sessions(
+                "needle",
+                SearchOptions {
+                    tools: true,
+                    project: Some("/work".into()),
+                    snippets,
+                    ..Default::default()
+                },
+                &fake,
+            )
+            .unwrap();
+            assert_eq!(result.matches.len(), 1);
+            let hit = &result.matches[0];
+            assert_eq!(hit.project, "/work");
+            assert_eq!(hit.snippets[0].role, "tool");
+            assert_eq!(hit.snippets.len(), snippets);
+        }
     }
 
     #[test]
