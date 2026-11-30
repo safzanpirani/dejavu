@@ -519,6 +519,17 @@ struct Batch {
     diagnostic: Option<StoreDiagnostic>,
 }
 
+/// Join in raw rank order. Metadata may be absent (direct JSONL) or contain
+/// extra paths (noise filtering); never scan the match list per candidate.
+fn ranked_rows<'a>(
+    rows: impl Iterator<Item = &'a (String, usize)>,
+    matches: impl Iterator<Item = &'a StoreSearchMatch>,
+) -> impl Iterator<Item = (&'a String, usize, Option<&'a StoreSearchMatch>)> {
+    let metadata: HashMap<&str, &StoreSearchMatch> =
+        matches.map(|m| (m.path.as_str(), m)).collect();
+    rows.map(move |(path, count)| (path, *count, metadata.get(path.as_str()).copied()))
+}
+
 /// `findSessions(terms, options)`.
 pub fn find_sessions(
     terms: &[String],
@@ -854,7 +865,7 @@ pub fn find_sessions(
     let mut store_timings: JsObject<u64> = JsObject::default();
     let mut skipped_by_path: HashMap<String, StoreDiagnostic> = HashMap::new();
     // path -> term index -> direct OpenCode metadata
-    let mut open_code_matches: HashMap<String, HashMap<usize, StoreSearchMatch>> = HashMap::new();
+    let mut open_code_matches: HashMap<&str, HashMap<usize, &StoreSearchMatch>> = HashMap::new();
     for batch in &scan_batches {
         let source = batch.store.source.as_str();
         let previous = store_timings.get(source).copied().unwrap_or(0);
@@ -862,39 +873,31 @@ pub fn find_sessions(
         if let Some(diagnostic) = &batch.diagnostic {
             skipped_by_path.insert(batch.store.path.clone(), diagnostic.clone());
         }
-        if batch.store.kind == StoreKind::Sqlite {
+        if !batch.from_index && batch.store.kind == StoreKind::Sqlite {
             for found in &batch.matches {
                 open_code_matches
-                    .entry(found.path.clone())
+                    .entry(found.path.as_str())
                     .or_default()
-                    .insert(batch.term_index, found.clone());
+                    .insert(batch.term_index, found);
             }
         }
     }
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut by_path: HashMap<String, usize> = HashMap::new();
     for batch in &scan_batches {
-        for (path, count) in &batch.rows {
+        for (path, count, metadata) in ranked_rows(batch.rows.iter(), batch.matches.iter()) {
             let index = *by_path.entry(path.clone()).or_insert_with(|| {
                 candidates.push(Candidate {
                     source: batch.store.source,
                     path: path.clone(),
-                    project: batch
-                        .matches
-                        .iter()
-                        .find(|m| m.path == *path)
-                        .map(|m| m.project.clone()),
-                    date: batch
-                        .matches
-                        .iter()
-                        .find(|m| m.path == *path)
-                        .map(|m| m.date.clone()),
+                    project: metadata.map(|m| m.project.clone()),
+                    date: metadata.map(|m| m.date.clone()),
                     indexed: batch.from_index,
                     raw_counts: Vec::new(),
                 });
                 candidates.len() - 1
             });
-            if let Some(found) = batch.matches.iter().find(|m| m.path == *path)
+            if let Some(found) = metadata
                 && candidates[index]
                     .date
                     .as_ref()
@@ -905,8 +908,8 @@ pub fn find_sessions(
             let term = &cleaned[batch.term_index];
             let raw = &mut candidates[index].raw_counts;
             match raw.iter_mut().find(|(t, _)| t == term) {
-                Some(slot) => slot.1 = *count,
-                None => raw.push((term.clone(), *count)),
+                Some(slot) => slot.1 = count,
+                None => raw.push((term.clone(), count)),
             }
         }
     }
@@ -1063,7 +1066,7 @@ pub fn find_sessions(
                             .join(" ");
                         for (term, _) in &candidate.raw_counts {
                             let date = open_code_matches
-                                .get(&candidate.path)
+                                .get(candidate.path.as_str())
                                 .and_then(|m| m.get(&term_index_of(term)))
                                 .map(|found| found.date.as_str());
                             scored.record(term, &message.role, &text, date, &cleaned);
@@ -1212,6 +1215,38 @@ mod tests {
     use crate::scan::FileMatchCount;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn ranked_metadata_is_visited_once_per_candidate() {
+        for n in [64usize, 128] {
+            let rows: Vec<_> = (0..n).map(|i| (format!("path{i}"), i)).collect();
+            let metadata: Vec<_> = rows
+                .iter()
+                .rev()
+                .map(|(path, count)| StoreSearchMatch {
+                    source: TranscriptSource::Codex,
+                    path: path.clone(),
+                    project: format!("project{count}"),
+                    date: format!("date{count}"),
+                    count: *count,
+                    snippets: Vec::new(),
+                })
+                .collect();
+            let (mut lookups, mut loaded) = (0, 0);
+            for (i, (path, count, m)) in ranked_rows(
+                rows.iter().inspect(|_| lookups += 1),
+                metadata.iter().inspect(|_| loaded += 1),
+            )
+            .enumerate()
+            {
+                let m = m.unwrap();
+                assert_eq!((path.as_str(), count), (m.path.as_str(), i));
+                assert_eq!(m.project, format!("project{i}"));
+                assert_eq!(m.date, format!("date{i}"));
+            }
+            assert_eq!((lookups, loaded), (n, n));
+        }
+    }
 
     #[test]
     fn opencode_keeps_its_project_for_filtering() {
