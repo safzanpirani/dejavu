@@ -33,7 +33,7 @@ use std::time::Instant;
 /// (4: Droid skill notifications are cut from user text; 5: Droid and Codex
 /// compaction summaries are indexed; 7: rows carry `time_ms` for same-day order;
 /// 8: Claude `api-request-blob` rows are not messages).
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 /// Bytes hashed at the start of each JSONL file to detect in-place rewrites versus appends.
 const HEAD_BYTES: u64 = 4096;
 /// Changed files are parsed in parallel in batches of at most this many files
@@ -178,17 +178,18 @@ CREATE TABLE message_rows (
     project TEXT NOT NULL,
     key TEXT NOT NULL DEFAULT '',
     legacy_message TEXT,
+    find_text TEXT,
     text TEXT NOT NULL
   );
 CREATE INDEX message_rows_path ON message_rows (path);
 CREATE INDEX message_rows_store_key ON message_rows (store, key);
 CREATE INDEX message_rows_legacy ON message_rows (store, legacy_message) WHERE legacy_message IS NOT NULL;
-CREATE VIRTUAL TABLE messages USING fts5(text, content='message_rows', content_rowid='id', tokenize='trigram');
+CREATE VIRTUAL TABLE messages USING fts5(text, find_text, content='message_rows', content_rowid='id', tokenize='trigram');
 CREATE TRIGGER message_rows_ai AFTER INSERT ON message_rows BEGIN
-    INSERT INTO messages(rowid, text) VALUES (new.id, new.text);
+    INSERT INTO messages(rowid, text, find_text) VALUES (new.id, new.text, new.find_text);
   END;
 CREATE TRIGGER message_rows_ad AFTER DELETE ON message_rows BEGIN
-    INSERT INTO messages(messages, rowid, text) VALUES ('delete', old.id, old.text);
+    INSERT INTO messages(messages, rowid, text, find_text) VALUES ('delete', old.id, old.text, old.find_text);
   END;",
         )
         .map_err(sql_error)?;
@@ -668,6 +669,7 @@ struct Row {
     time_ms: i64,
     project: String,
     text: String,
+    find_text: Option<String>,
 }
 
 enum Parsed {
@@ -714,6 +716,7 @@ fn visible_rows(
             time_ms: message.time_ms.unwrap_or(0),
             project: compact_home(message.project.as_deref().unwrap_or(file_project)).to_string(),
             text: message.text,
+            find_text: message.find_text,
         })
         .collect()
 }
@@ -950,7 +953,7 @@ fn write_batch<'a>(
     {
         let mut insert = transaction
             .prepare_cached(
-                "INSERT INTO message_rows (store, path, source, role, date, time_ms, project, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO message_rows (store, path, source, role, date, time_ms, project, text, find_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .map_err(sql_error)?;
         let mut upsert = transaction
@@ -973,7 +976,8 @@ fn write_batch<'a>(
                             row.date,
                             row.time_ms,
                             row.project,
-                            row.text
+                            row.text,
+                            row.find_text
                         ])
                         .map_err(sql_error)?;
                 }
@@ -1398,7 +1402,7 @@ impl IndexReader {
         };
         for paths in paths.chunks(400) {
             let sql = format!(
-                "SELECT r.path, r.role, r.text, r.date FROM {table}
+                "SELECT r.path, r.role, coalesce(r.find_text,r.text), r.date FROM {table}
                 WHERE {predicate} AND r.path IN ({}) ORDER BY r.id",
                 placeholders(paths.len())
             );
@@ -1513,6 +1517,8 @@ impl IndexReader {
             filter_values.extend([SqlValue::Text(project.clone()), SqlValue::Text(project)]);
         }
         if let Some((since, user_only)) = find_since {
+            conditions.push_str(" AND (r.find_text IS NULL OR r.id IN (SELECT rowid FROM messages WHERE find_text MATCH ?))");
+            filter_values.push(SqlValue::Text(fts_literal(query)));
             if user_only {
                 conditions.push_str(" AND r.role = 'user'");
             }
@@ -1527,7 +1533,7 @@ impl IndexReader {
                     conditions.push_str(" AND ");
                 }
                 conditions.push_str(
-                    "substr(ltrim(r.text, char(9)||char(10)||char(13)||' '), 1, length(?)) <> ?",
+                    "substr(ltrim(coalesce(r.find_text,r.text), char(9)||char(10)||char(13)||' '), 1, length(?)) <> ?",
                 );
                 filter_values.extend([
                     SqlValue::Text((*prefix).to_string()),
@@ -1537,15 +1543,25 @@ impl IndexReader {
             conditions.push_str("))");
         }
         let date_aggregate = if find_since.is_some() { "MAX" } else { "MIN" };
+        let text = if find_since.is_some() {
+            "coalesce(r.find_text,r.text)"
+        } else {
+            "r.text"
+        };
+        let column = if find_since.is_some() {
+            "messages"
+        } else {
+            "messages.text"
+        };
         let sql = format!(
             "
     SELECT store, path, source, SUM(MAX(1, occurrences)) AS count, {date_aggregate}(date) AS date, MIN(project) AS project
     FROM (
       SELECT r.store, r.path, r.source, r.date, r.project,
-             (length(lower(r.text)) - length(replace(lower(r.text), ?, ''))) / length(?) AS occurrences
+             (length(lower({text})) - length(replace(lower({text}), ?, ''))) / length(?) AS occurrences
       FROM messages
       JOIN message_rows r ON r.id = messages.rowid
-      WHERE messages MATCH ? AND r.store IN ({}) {conditions}
+      WHERE {column} MATCH ? AND r.store IN ({}) {conditions}
     )
     GROUP BY path
     ORDER BY count DESC, {tie} DESC
@@ -1597,7 +1613,7 @@ impl IndexReader {
             return Ok(out);
         }
         let sql = format!(
-            "WITH hits AS MATERIALIZED (SELECT rowid AS id FROM messages WHERE messages MATCH ?)
+            "WITH hits AS MATERIALIZED (SELECT rowid AS id FROM messages WHERE text MATCH ?)
       SELECT r.path, r.id FROM hits JOIN message_rows r ON r.id = hits.id WHERE r.path IN ({}){}",
             placeholders(paths.len()),
             if since.is_some() {

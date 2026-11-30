@@ -1153,6 +1153,9 @@ pub fn serialize_recall_messages(messages: &[RecallMessage]) -> String {
 pub struct VisibleMessage {
     pub role: &'static str,
     pub text: String,
+    /// Authored Codex blocks when the literal representation also contains setup.
+    #[serde(skip)]
+    pub find_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1182,6 +1185,7 @@ pub fn extract_visible_message(line: &str, source: TranscriptSource) -> Option<V
         return Some(VisibleMessage {
             role,
             text,
+            find_text: None,
             date,
             project: None,
             time_ms,
@@ -1193,6 +1197,7 @@ pub fn extract_visible_message(line: &str, source: TranscriptSource) -> Option<V
         return Some(VisibleMessage {
             role: "user",
             text,
+            find_text: None,
             date,
             project: row.cwd.0,
             time_ms,
@@ -1216,6 +1221,7 @@ pub fn extract_visible_message(line: &str, source: TranscriptSource) -> Option<V
     } else {
         row.message?
     };
+
     let (role, content) = envelope.into_recall_from(source)?;
     let mut text = String::new();
     let mut first = true;
@@ -1231,14 +1237,43 @@ pub fn extract_visible_message(line: &str, source: TranscriptSource) -> Option<V
     if text.is_empty() {
         return None;
     }
+    let find_text = (source == TranscriptSource::Codex
+        && role == "user"
+        && content
+            .iter()
+            .filter_map(RecallBlock::text)
+            .any(|part| !crate::find::is_real_user_prompt(part)))
+    .then(|| {
+        let mut authored = String::new();
+        for part in content
+            .iter()
+            .filter_map(RecallBlock::text)
+            .filter(|s| crate::find::is_real_user_prompt(s))
+        {
+            if !authored.is_empty() {
+                authored.push(' ');
+            }
+            authored.push_str(part);
+        }
+        authored
+    });
     let (date, time_ms) = date_and_time(row.timestamp.0);
     Some(VisibleMessage {
         role,
         text,
+        find_text,
         date,
         project: row.cwd.0,
         time_ms,
     })
+}
+
+pub(crate) fn extract_find_message(line: &str, source: TranscriptSource) -> Option<VisibleMessage> {
+    let mut message = extract_visible_message(line, source)?;
+    if let Some(text) = message.find_text.take() {
+        message.text = text;
+    }
+    Some(message)
 }
 
 #[cfg(test)]

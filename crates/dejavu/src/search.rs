@@ -417,6 +417,7 @@ pub fn search_sessions(
                             .map(|call| VisibleMessage {
                                 role: "tool",
                                 text: call.text,
+                                find_text: None,
                                 date: call
                                     .timestamp
                                     .map(|stamp| js::prefix(&stamp, 10).to_string()),

@@ -8,7 +8,7 @@ use crate::js;
 use crate::opencode::iso_date_from_millis;
 use crate::paths::{date_from_path, js_lower};
 use crate::pool::map_pool;
-use crate::reader::extract_visible_message;
+use crate::reader::extract_find_message;
 use crate::scan::locale_compare;
 use crate::search::{Backend, js_trim, prepare_recall_messages};
 use crate::types::{
@@ -357,7 +357,7 @@ pub fn find_opening_prompt(path: &str, source: TranscriptSource, backend: &dyn B
         return String::new();
     };
     for line in prefix.split('\n') {
-        if let Some(message) = extract_visible_message(line, source)
+        if let Some(message) = extract_find_message(line, source)
             && message.role == "user"
             && is_real_user_prompt(&message.text)
         {
@@ -366,7 +366,7 @@ pub fn find_opening_prompt(path: &str, source: TranscriptSource, backend: &dyn B
     }
     let mut opening = String::new();
     backend.visit_lines("", path, usize::MAX, &mut |line| {
-        if let Some(message) = extract_visible_message(line, source)
+        if let Some(message) = extract_find_message(line, source)
             && message.role == "user"
             && is_real_user_prompt(&message.text)
         {
@@ -778,7 +778,7 @@ pub fn find_sessions(
                         }
                     } else {
                         backend.visit_lines(term, path, usize::MAX, &mut |line| {
-                            if let Some(message) = extract_visible_message(line, store.source) {
+                            if let Some(message) = extract_find_message(line, store.source) {
                                 consider(message.role, &message.text);
                             }
                             true
@@ -824,7 +824,7 @@ pub fn find_sessions(
                         }
                     } else {
                         backend.visit_lines(term, path, usize::MAX, &mut |line| {
-                            if extract_visible_message(line, store.source)
+                            if extract_find_message(line, store.source)
                                 .is_some_and(|m| m.role == "user" && eligible(&m.text))
                             {
                                 *count += 1;
@@ -952,7 +952,7 @@ pub fn find_sessions(
             let mut latest = String::new();
             for (term, _) in &candidate.raw_counts {
                 backend.visit_lines(term, &candidate.path, usize::MAX, &mut |line| {
-                    if let Some(message) = extract_visible_message(line, candidate.source)
+                    if let Some(message) = extract_find_message(line, candidate.source)
                         && (message.role != "user" || is_real_user_prompt(&message.text))
                         && js_lower(&message.text).contains(js_lower(term).as_ref())
                         && let Some(date) = message.date
@@ -968,7 +968,7 @@ pub fn find_sessions(
                     return date.clone();
                 }
                 backend.visit_lines("", &candidate.path, usize::MAX, &mut |line| {
-                    if let Some(message) = extract_visible_message(line, candidate.source)
+                    if let Some(message) = extract_find_message(line, candidate.source)
                         && let Some(date) = message.date
                         && date > latest
                     {
@@ -1072,7 +1072,7 @@ pub fn find_sessions(
                 } else {
                     for (term, _) in &candidate.raw_counts {
                         backend.visit_lines(term, &candidate.path, usize::MAX, &mut |line| {
-                            if let Some(message) = extract_visible_message(line, candidate.source) {
+                            if let Some(message) = extract_find_message(line, candidate.source) {
                                 scored.record(
                                     term,
                                     message.role,
@@ -1112,7 +1112,7 @@ pub fn find_sessions(
                 activity.get(&candidate.path).cloned().unwrap_or_else(|| {
                     let mut latest = String::new();
                     backend.visit_lines("", &candidate.path, usize::MAX, &mut |line| {
-                        if let Some(message) = extract_visible_message(line, candidate.source)
+                        if let Some(message) = extract_find_message(line, candidate.source)
                             && let Some(date) = message.date
                             && date > latest
                         {

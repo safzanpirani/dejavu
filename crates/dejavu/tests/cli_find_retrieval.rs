@@ -277,3 +277,35 @@ fn user_find_requires_every_term_before_the_cap() {
         std::fs::remove_file(dir.join("real.jsonl")).unwrap();
     }
 }
+
+#[test]
+fn codex_setup_blocks_do_not_hide_or_impersonate_authored_text() {
+    let f = Fixture::new();
+    let setup = "<environment_context>setupmarker</environment_context>";
+    for (name, blocks) in [
+        ("first", vec![setup, "humanmarker"]),
+        ("last", vec!["humanmarker", setup]),
+        ("only", vec![setup]),
+    ] {
+        let content: Vec<_> = blocks
+            .iter()
+            .map(|s| json!({"type":"input_text","text":s}))
+            .collect();
+        write_codex(&f, &format!("{name}.jsonl"), "/work", &[json!({"type":"response_item","payload":{"type":"message","role":"user","content":content}}).to_string()]);
+    }
+    for extra in [&[][..], &["--no-index"]] {
+        for (needle, n) in [("humanmarker", 2), ("setupmarker", 0)] {
+            let mut args = vec!["find", needle, "--user", "-s", "codex", "--json"];
+            args.extend(extra);
+            let result = f.run(&args);
+            let hits = result["hits"].as_array().unwrap();
+            assert_eq!(hits.len(), n);
+            for h in hits {
+                assert_eq!(h["openingPrompt"], "humanmarker");
+            }
+        }
+        let mut args = vec!["search", "setupmarker", "-s", "codex", "--json"];
+        args.extend(extra);
+        assert_eq!(f.run(&args)["matches"].as_array().unwrap().len(), 3);
+    }
+}
