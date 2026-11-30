@@ -2126,6 +2126,34 @@ mod tests {
     }
 
     #[test]
+    fn same_size_rewrite_beyond_the_head_is_not_an_append() {
+        let root = temp_root("same-size-rewrite");
+        let stores = [store(TranscriptSource::Claude, StoreKind::Jsonl, &root)];
+        let index = format!("{root}/index.sqlite");
+        let path = format!("{root}/session.jsonl");
+        let head = claude_line("user", &"x".repeat(5000));
+        for (term, stamp) in [("oldmarker", 1000), ("newmarker", 2000)] {
+            std::fs::write(
+                &path,
+                format!("{head}\n{}\n", claude_line("assistant", term)),
+            )
+            .unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(
+                    std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(stamp),
+                )
+                .unwrap();
+            assert_eq!(refresh(&stores, &index).messages, 2);
+            assert_eq!(counts(term, &stores, &index), [1]);
+        }
+        assert!(counts("oldmarker", &stores, &index).is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn appends_only_the_new_tail_of_a_growing_jsonl_file() {
         use std::io::Write;
         let root = temp_root("append");
