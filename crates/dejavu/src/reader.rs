@@ -755,6 +755,11 @@ trait TreeNode {
     fn is_hook(&self) -> bool;
 }
 
+fn session_end_failure(role: Option<&str>, text: Option<&str>) -> bool {
+    role == Some("user")
+        && text.is_some_and(|s| s.starts_with("SessionEnd hook error: Hook exited with code "))
+}
+
 impl<const FULL: bool> TreeNode for Row<FULL> {
     fn node_type(&self) -> Option<&str> {
         self.kind.0.as_deref()
@@ -764,9 +769,17 @@ impl<const FULL: bool> TreeNode for Row<FULL> {
         Some(JsRef::from_js(&self.links[link]))
     }
     fn is_hook(&self) -> bool {
-        self.message
-            .as_ref()
-            .is_some_and(|message| message.hook_event.0.is_some())
+        self.message.as_ref().is_some_and(|m| {
+            m.hook_event.0.is_some()
+                || (truthy_link(self, LINK_PARENT_ID).is_none()
+                    && session_end_failure(
+                        m.role.0.as_deref(),
+                        match m.content.0.as_slice() {
+                            [RecallBlock::Text { text }] => Some(text),
+                            _ => None,
+                        },
+                    ))
+        })
     }
 }
 
@@ -778,9 +791,21 @@ impl TreeNode for TreeEntry {
         self.get(LINK_NAMES[link]).map(JsRef::from_value)
     }
     fn is_hook(&self) -> bool {
-        self.get("message")
-            .and_then(|message| message.get("hookEventName"))
-            .is_some_and(|name| !name.is_null())
+        self.get("message").is_some_and(|m| {
+            m.get("hookEventName").is_some_and(|name| !name.is_null())
+                || (truthy_link(self, LINK_PARENT_ID).is_none()
+                    && session_end_failure(
+                        m.get("role").and_then(Value::as_str),
+                        m.get("content").and_then(|c| {
+                            c.as_str().or_else(|| match c.as_array()?.as_slice() {
+                                [block] if block.get("type")?.as_str()? == "text" => {
+                                    block.get("text")?.as_str()
+                                }
+                                _ => None,
+                            })
+                        }),
+                    ))
+        })
     }
 }
 
@@ -1674,6 +1699,40 @@ mod tests {
             .map(|entry| entry.line)
             .collect();
         assert_eq!(lines, [3, 4, 7, 8, 9]);
+    }
+
+    #[test]
+    fn droid_session_end_failure_is_not_a_leaf_but_a_new_prompt_is() {
+        let mut entries = vec![
+            message("a", None, "user", "hello"),
+            message("b", Some("a"), "assistant", "world"),
+            message(
+                "failure",
+                None,
+                "user",
+                "SessionEnd hook error: Hook exited with code 1",
+            ),
+        ];
+        for expected in [vec!["hello", "world"], vec!["new root"]] {
+            let text = rows(&entries);
+            assert_eq!(
+                texts(&recall_messages_from_text(&text, TranscriptSource::Droid)),
+                expected
+            );
+            let lines: Vec<_> = branch_entries(parse_jsonl(&text), TranscriptSource::Droid)
+                .iter()
+                .map(|entry| entry.line)
+                .collect();
+            assert_eq!(
+                lines,
+                if entries.len() == 3 {
+                    vec![1, 2]
+                } else {
+                    vec![4]
+                }
+            );
+            entries.push(message("next", None, "user", "new root"));
+        }
     }
 
     #[test]
