@@ -1198,11 +1198,34 @@ fn repair_opencode_session(
 }
 
 fn purge_scrubbed_file(database: &Connection, path: &str) -> Result<(), String> {
-    let tx = database.unchecked_transaction().map_err(sql_error)?;
-    tx.execute("DELETE FROM files WHERE path = ?", [path])
-        .map_err(sql_error)?;
-    tx.execute("DELETE FROM message_rows WHERE path = ?", [path])
-        .map_err(sql_error)?;
+    let target = std::fs::canonicalize(path).map_err(|e| fs_error(&e, "stat", path))?;
+    let tx =
+        rusqlite::Transaction::new_unchecked(database, rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+    let mut aliases = Vec::new();
+    {
+        let mut stmt = tx.prepare("SELECT path FROM files").map_err(sql_error)?;
+        let mut rows = stmt.query([]).map_err(sql_error)?;
+        while let Some(row) = rows.next().map_err(sql_error)? {
+            let indexed = row
+                .get_ref(0)
+                .map_err(sql_error)?
+                .as_str()
+                .map_err(|e| e.to_string())?;
+            if indexed == path
+                || (!crate::virtual_store::is_virtual_locator(indexed)
+                    && std::fs::canonicalize(indexed).ok().as_ref() == Some(&target))
+            {
+                aliases.push(indexed.to_owned());
+            }
+        }
+    }
+    for alias in aliases {
+        tx.execute("DELETE FROM files WHERE path = ?", [&alias])
+            .map_err(sql_error)?;
+        tx.execute("DELETE FROM message_rows WHERE path = ?", [&alias])
+            .map_err(sql_error)?;
+    }
     tx.execute("INSERT INTO metadata(key,value) VALUES ('jsonl_scrub_epoch',1) ON CONFLICT(key) DO UPDATE SET value=value+1", []).map_err(sql_error)?;
     tx.commit().map_err(sql_error)
 }

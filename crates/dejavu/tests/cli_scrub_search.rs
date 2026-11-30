@@ -77,6 +77,52 @@ fn scrub_reindexes_jsonl_with_unchanged_head_and_larger_replacement() {
     store.check_scrub(path.to_str().unwrap(), "claude");
 }
 
+#[cfg(unix)]
+#[test]
+fn scrub_through_symlinked_parent_purges_real_path_before_search() {
+    let s = Store::new("alias-parent");
+    let projects = s.0.join(".claude/projects");
+    std::os::unix::fs::symlink(projects.join("demo"), projects.join("alias")).unwrap();
+    let path = projects.join("demo/test.jsonl");
+    let head =
+        json!({"uuid":"a","type":"user","message":{"role":"user","content":"x".repeat(5000)}});
+    let row = json!({"uuid":"b","parentUuid":"a","type":"assistant","message":{"role":"assistant","content":"oldmarker"}});
+    fs::write(&path, format!("{head}\n{row}\n")).unwrap();
+    assert_eq!(s.hits("oldmarker", "claude", &[]).len(), 1);
+    let alias = projects.join("alias/test.jsonl");
+    s.run(&[
+        "scrub",
+        alias.to_str().unwrap(),
+        "--pattern",
+        "oldmarker",
+        "--placeholder",
+        "replacementmarker",
+    ]);
+    let cache = Connection::open(s.0.join("index.db")).unwrap();
+    assert_eq!(
+        cache
+            .query_row(
+                "SELECT count(*) FROM message_rows WHERE text LIKE '%oldmarker%'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        cache
+            .query_row(
+                "SELECT count(*) FROM files WHERE path=?",
+                [path.to_str().unwrap()],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        0
+    );
+    assert!(s.hits("oldmarker", "claude", &[]).is_empty());
+    assert_eq!(s.hits("replacementmarker", "claude", &[]).len(), 1);
+}
+
 #[test]
 fn scrub_reindexes_opencode_even_with_unchanged_cursors() {
     for version in ["legacy", "v2"] {
