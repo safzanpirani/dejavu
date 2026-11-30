@@ -1515,7 +1515,7 @@ impl IndexReader {
         // Find's eligibility rules (no subagents or injected user turns) and its activity cutoff.
         find_since: Option<(Option<&str>, bool)>,
     ) -> Result<Vec<GroupedRow>, String> {
-        if js::len(query) < 3 || stores.is_empty() {
+        if query.chars().nth(2).is_none() || stores.is_empty() {
             return Ok(Vec::new());
         }
         let lowered = js_lower(query).into_owned();
@@ -1690,7 +1690,7 @@ pub fn search_transcript_index(
     path: &str,
     limit: usize,
 ) -> Result<Vec<IndexedFileMatch>, String> {
-    if js::len(query) < 3 || stores.is_empty() {
+    if query.chars().nth(2).is_none() || stores.is_empty() {
         return Ok(Vec::new());
     }
     let reader = IndexReader::open(path)?;
@@ -1715,7 +1715,7 @@ pub fn search_transcript_index_matches(
     limit: usize,
     snippet_limit: usize,
 ) -> Result<Vec<IndexedStoreMatch>, String> {
-    if js::len(query) < 3 || stores.is_empty() {
+    if query.chars().nth(2).is_none() || stores.is_empty() {
         return Ok(Vec::new());
     }
     let reader = IndexReader::open(path)?;

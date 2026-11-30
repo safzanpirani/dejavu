@@ -123,3 +123,19 @@ fn tool_search_limits_visible_snippets_not_raw_lines_or_files() {
         assert_eq!(hits[0]["count"], 22);
     }
 }
+
+#[test]
+fn two_unicode_scalars_do_not_require_an_fts_trigram() {
+    let store = Store::new("unicode");
+    let path = store.0.join(".claude/projects/demo/unicode.jsonl");
+    fs::write(
+        &path,
+        json!({"type":"user","message":{"role":"user","content":"😀a"}}).to_string(),
+    )
+    .unwrap();
+    for flags in [&[][..], &["--no-index"]] {
+        let hits = store.hits("😀a", "claude", flags);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0]["count"], 1);
+    }
+}

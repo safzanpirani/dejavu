@@ -299,7 +299,7 @@ pub fn search_sessions(
     if let Some(index_path) = backend.index_path()
         && !options.no_index
         && !options.tools
-        && js::len(needle) >= 3
+        && needle.chars().nth(2).is_some()
     {
         let attempt =
             || -> Result<(IndexReader, HashMap<String, Vec<StoreSearchMatch>>), String> {
