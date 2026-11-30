@@ -871,7 +871,16 @@ pub fn show_memory(
     root: &str,
     store: &dyn MemoryStore,
 ) -> Result<ShownMemory, String> {
-    let files = memory_files(root, store)?;
+    let wiki_hint = selector
+        .strip_prefix("wiki:")
+        .filter(|slug| !slug.is_empty())
+        .map(|slug| format!("use wiki read {slug} to open this wiki page"));
+    let files = match memory_files(root, store) {
+        Err(error) if error.starts_with("ENOENT") && wiki_hint.is_some() => {
+            return Err(wiki_hint.unwrap());
+        }
+        result => result?,
+    };
     let candidates: Vec<&MemoryFile> = match files.iter().find(|file| file.path == selector) {
         Some(exact) => vec![exact],
         None => files
@@ -884,7 +893,7 @@ pub fn show_memory(
             .collect(),
     };
     if candidates.is_empty() {
-        return Err(format!("no Claude memory matches '{selector}'"));
+        return Err(wiki_hint.unwrap_or_else(|| format!("no Claude memory matches '{selector}'")));
     }
     let chosen = if candidates.len() == 1 {
         Some(candidates[0])

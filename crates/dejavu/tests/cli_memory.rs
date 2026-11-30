@@ -56,6 +56,29 @@ fn memory_show_accepts_the_exact_leading_hyphen_key_from_memory_list() {
 }
 
 #[test]
+fn memory_show_explains_wiki_search_labels_even_without_claude_memory() {
+    let root = temp_root("wiki-label-show");
+    for missing in [true, false] {
+        if !missing {
+            std::fs::create_dir_all(&root).unwrap();
+        }
+        let output = dejavu()
+            .args([
+                "memory",
+                "show",
+                "wiki:disk-cleanup",
+                "--root",
+                root.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("wiki read disk-cleanup"));
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn memory_reads_claude_config_dir_projects() {
     let root = temp_root("memory-config");
     let dir = root.join("projects").join("-p").join("memory");
