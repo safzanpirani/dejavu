@@ -132,7 +132,7 @@ fn embed_command(mut args: Args, root: &str, common: Common) -> Outcome {
                 now_ms: now,
                 immediate,
                 timeout: Duration::from_secs(120),
-                max_standard: None,
+                passage_budget: None,
                 rate_limit_wait: Some(Duration::from_secs(62)),
                 progress: Some(&progress),
                 roots: &[root, wiki.as_str()],

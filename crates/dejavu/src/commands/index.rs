@@ -87,7 +87,7 @@ fn advance_memory_embeddings(path: &str, common: Common) {
                 now_ms,
                 immediate: false,
                 timeout: std::time::Duration::from_secs(120),
-                max_standard: None,
+                passage_budget: None,
                 rate_limit_wait: None,
                 progress: None,
                 roots: &[root.as_str(), wiki.as_str()],

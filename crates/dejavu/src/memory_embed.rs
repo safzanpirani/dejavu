@@ -34,7 +34,7 @@ const BATCH_PATIENCE_MS: i64 = 24 * 60 * 60 * 1000;
 pub const ADVANCE_INTERVAL_MS: i64 = 10 * 60 * 1000;
 /// Chunks a search may embed through the standard endpoint on the way; a
 /// larger backlog waits for `dejavu memory embed`.
-const SEARCH_STANDARD_CHUNKS: usize = 200;
+const SEARCH_PASSAGE_BUDGET: usize = 200;
 const RRF_K: f64 = 60.0;
 /// A file is a semantic result when its closest passage scores at least this
 /// and within `SIMILARITY_MARGIN` of the best file. Measured on
@@ -1018,9 +1018,8 @@ pub struct AdvanceOptions<'a> {
     /// Embed everything through the standard endpoint now instead of batching.
     pub immediate: bool,
     pub timeout: Duration,
-    /// Most chunks to embed through the standard endpoint in this run; a
-    /// search uses it to stay quick. `None` embeds everything queued for it.
-    pub max_standard: Option<usize>,
+    /// Total passage attempts across both transports, including retries. The query is separate.
+    pub passage_budget: Option<usize>,
     /// How long to wait before retrying a rate-limited (HTTP 429) standard
     /// request, up to `RATE_LIMIT_RETRIES` times in a row. `None` stops at the
     /// first one, as a search must.
@@ -1075,6 +1074,7 @@ fn rows_with_status(
     database: &Connection,
     statuses: &[ChunkStatus],
     options: &AdvanceOptions,
+    limit: usize,
 ) -> Result<Vec<Row>, String> {
     let marks = |n: usize| vec!["?"; n].join(", ");
     let mut statement = database
@@ -1102,7 +1102,10 @@ fn rows_with_status(
                 .chain(options.roots.iter().copied()),
         ))
         .map_err(sql)?;
-    while let Some(row) = query.next().map_err(sql)? {
+    while rows.len() < limit {
+        let Some(row) = query.next().map_err(sql)? else {
+            break;
+        };
         let path: String = row.get(5).map_err(sql)?;
         if held_back(&path) {
             continue;
@@ -1155,16 +1158,16 @@ fn embed_rows(
     rows: &[&Row],
     options: &AdvanceOptions,
     stats: &mut AdvanceStats,
+    remaining: &mut usize,
 ) -> Result<bool, String> {
     let document = |row: &Row| embed::format_document(embedder.model(), &row.title, &row.text);
-    let room = options
-        .max_standard
-        .map_or(rows.len(), |max| max.saturating_sub(stats.embedded));
-    let complete = room >= rows.len();
-    let rows = &rows[..room.min(rows.len())];
     let total = rows.len();
     let mut finished = 0;
     for chunk in rows.chunks(STANDARD_GROUP) {
+        if *remaining == 0 {
+            return Ok(false);
+        }
+        let chunk = &chunk[..chunk.len().min(*remaining)];
         if !keep_lease(database, stats)? {
             return Ok(false);
         }
@@ -1173,6 +1176,7 @@ fn embed_rows(
         let mut outcome = if group.is_empty() {
             Ok(Vec::new())
         } else {
+            *remaining -= texts.len();
             embedder.embed(&texts, options.timeout)
         };
         for _ in 0..RATE_LIMIT_RETRIES {
@@ -1184,10 +1188,14 @@ fn embed_rows(
                     }
                     // A sync during the wait may have edited, removed or withheld a row.
                     group = still_queued(database, group, stats)?;
+                    if group.len() > *remaining {
+                        return Ok(false);
+                    }
                     texts = group.iter().map(|row| document(row)).collect();
                     outcome = if group.is_empty() {
                         Ok(Vec::new())
                     } else {
+                        *remaining -= texts.len();
                         embedder.embed(&texts, options.timeout)
                     };
                 }
@@ -1217,6 +1225,10 @@ fn embed_rows(
                     if still_queued(database, [row], stats)?.is_empty() {
                         continue;
                     }
+                    if *remaining == 0 {
+                        return Ok(false);
+                    }
+                    *remaining -= 1;
                     match embedder.embed(&[document(row)], options.timeout) {
                         Ok(vectors) => {
                             if store_vector(
@@ -1264,7 +1276,7 @@ fn embed_rows(
             progress(finished, total);
         }
     }
-    Ok(complete)
+    Ok(finished == total)
 }
 
 /// The rows still queued as they were read: same id, text hash and status.
@@ -1690,6 +1702,7 @@ fn advance_leased(
     }
 
     let batching = embedder.batch_supported() && !options.immediate;
+    let mut remaining = options.passage_budget.unwrap_or(usize::MAX);
     let standard = rows_with_status(
         database,
         if batching {
@@ -1698,13 +1711,23 @@ fn advance_leased(
             &[ChunkStatus::Retry, ChunkStatus::Pending]
         },
         options,
+        remaining,
     )?;
     let standard: Vec<&Row> = standard.iter().collect();
-    if !embed_rows(database, embedder, &standard, options, &mut stats)? || !batching {
+    if !embed_rows(
+        database,
+        embedder,
+        &standard,
+        options,
+        &mut stats,
+        &mut remaining,
+    )? || !batching
+        || remaining == 0
+    {
         return Ok(stats);
     }
 
-    let pending = rows_with_status(database, &[ChunkStatus::Pending], options)?;
+    let pending = rows_with_status(database, &[ChunkStatus::Pending], options, remaining)?;
     let submit = format!(
         "UPDATE memory_chunks SET status = {}, batch_id = ?, batch_pos = ?
          WHERE id = ? AND path = ? AND content_sha = ? AND {}",
@@ -1715,7 +1738,13 @@ fn advance_leased(
     while start < pending.len() {
         let mut end = start;
         let mut bytes = 0;
-        while end < pending.len() && end - start < BATCH_CHUNKS {
+        // Leave room for a standard fallback if the key rejects its first batch.
+        let cap = if start == 0 && options.passage_budget.is_some() {
+            BATCH_CHUNKS.min(remaining.div_ceil(2))
+        } else {
+            BATCH_CHUNKS.min(remaining)
+        };
+        while end < pending.len() && end - start < cap {
             bytes += pending[end].title.len() + pending[end].text.len();
             if end > start && bytes > BATCH_BYTES {
                 break;
@@ -1735,6 +1764,7 @@ fn advance_leased(
             .iter()
             .map(|row| embed::format_document(model, &row.title, &row.text))
             .collect();
+        remaining -= texts.len();
         match embedder.submit_batch(&texts) {
             Ok(batch) => {
                 let transaction = database.unchecked_transaction().map_err(sql)?;
@@ -1777,7 +1807,14 @@ fn advance_leased(
                 ));
                 // The rows this batch dropped as no longer queued are not tried again.
                 let rest: Vec<&Row> = group.iter().copied().chain(&pending[end..]).collect();
-                embed_rows(database, embedder, &rest, options, &mut stats)?;
+                embed_rows(
+                    database,
+                    embedder,
+                    &rest,
+                    options,
+                    &mut stats,
+                    &mut remaining,
+                )?;
                 break;
             }
         }
@@ -2094,7 +2131,7 @@ pub fn semantic_search(
                 now_ms,
                 immediate: false,
                 timeout: Duration::from_secs(20),
-                max_standard: Some(SEARCH_STANDARD_CHUNKS),
+                passage_budget: Some(SEARCH_PASSAGE_BUDGET),
                 rate_limit_wait: None,
                 progress: None,
                 roots: &roots,
@@ -2244,6 +2281,7 @@ mod tests {
         /// What every batch submission answers, and how many were tried.
         submit_error: Option<EmbedError>,
         submits: std::cell::Cell<usize>,
+        batch_attempts: std::cell::Cell<usize>,
         /// Runs inside each standard call, while the provider "works".
         on_embed: Option<Box<dyn Fn()>>,
     }
@@ -2260,6 +2298,7 @@ mod tests {
                 poll_error: None,
                 submit_error: None,
                 submits: std::cell::Cell::new(0),
+                batch_attempts: std::cell::Cell::new(0),
                 on_embed: None,
             }
         }
@@ -2327,6 +2366,8 @@ mod tests {
         }
         fn submit_batch(&self, texts: &[String]) -> Result<String, EmbedError> {
             self.submits.set(self.submits.get() + 1);
+            self.batch_attempts
+                .set(self.batch_attempts.get() + texts.len());
             if let Some(error) = &self.submit_error {
                 return Err(error.clone());
             }
@@ -2495,7 +2536,7 @@ mod tests {
             now_ms,
             immediate,
             timeout: Duration::from_secs(1),
-            max_standard: None,
+            passage_budget: None,
             rate_limit_wait: Some(Duration::ZERO),
             progress: None,
             roots: &["/mem", "/wiki/pages"],
@@ -3190,6 +3231,57 @@ mod tests {
             semantic_search("storage", "/mem", &projects, &files, index, &fake, 1, 10).unwrap();
         let names: Vec<&str> = found.iter().map(|(found, _)| found.name.as_str()).collect();
         assert_eq!(names, ["mixed.md"]);
+    }
+
+    #[test]
+    fn search_limits_passage_attempts_across_transports_and_fallback() {
+        for reject in [false, true] {
+            let files = Files::default();
+            for n in 0..=SEARCH_PASSAGE_BUDGET {
+                files.put(&format!("n{n:03}.md"), &format!("Disk note {n:03}"));
+            }
+            let dir = TempDir::new("dejavu-embed-budget-").unwrap();
+            let index = dir.path().join("index.sqlite");
+            let mut fake = Fake::new(true);
+            if reject {
+                fake.submit_error = Some(EmbedError {
+                    retryable: false,
+                    status: Some(400),
+                    message: "unavailable".into(),
+                });
+            }
+            semantic_search(
+                "storage query",
+                "/mem",
+                &SearchOptions::default(),
+                &files,
+                index.to_str().unwrap(),
+                &fake,
+                1,
+                10,
+            )
+            .unwrap();
+            let sent = fake.sent.borrow();
+            assert!(sent.last().unwrap().contains("storage query"));
+            let accepted: usize = fake
+                .batches
+                .borrow()
+                .iter()
+                .map(|(rows, _)| rows.len())
+                .sum();
+            assert_eq!(
+                fake.batch_attempts.get() + sent.len() - accepted - 1,
+                SEARCH_PASSAGE_BUDGET
+            );
+            assert_eq!(fake.batch_attempts.get(), if reject { 100 } else { 200 });
+            drop(sent);
+            fake.finish_batches();
+            let db = open(&dir);
+            advance(&db, &fake, &options(2, true)).unwrap();
+            let after = status(&db, &["/mem"]).unwrap();
+            assert_eq!(after.pending + after.retry + after.submitted, 0);
+            assert_eq!(after.done, 201);
+        }
     }
 
     #[test]
