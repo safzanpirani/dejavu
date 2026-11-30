@@ -102,9 +102,9 @@ pub trait MemoryStore {
     /// Every `*/memory/*.md` file below `root`, as full paths.
     fn glob(&self, root: &str) -> Result<Vec<String>, String>;
     /// Every `*.md` file directly in the wiki's page directory, as full paths.
-    /// A missing or unreadable directory has no pages.
-    fn glob_wiki(&self, _pages: &str) -> Vec<String> {
-        Vec::new()
+    /// `None` means the directory is missing, not that enumeration succeeded.
+    fn glob_wiki(&self, _pages: &str) -> Result<Option<Vec<String>>, String> {
+        Ok(None)
     }
     fn read(&self, path: &str) -> Result<String, String>;
     /// A file's size and modification time in nanoseconds, to skip unchanged
@@ -160,19 +160,23 @@ impl MemoryStore for Disk {
         Ok(paths)
     }
 
-    fn glob_wiki(&self, pages: &str) -> Vec<String> {
-        let Ok(entries) = std::fs::read_dir(pages) else {
-            return Vec::new();
+    fn glob_wiki(&self, pages: &str) -> Result<Option<Vec<String>>, String> {
+        let entries = match std::fs::read_dir(pages) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            result => result.map_err(|e| fs_error(&e, pages))?,
         };
-        let mut paths: Vec<String> = entries
-            .flatten()
-            .filter(|file| file.file_type().is_ok_and(|kind| kind.is_file()))
-            .map(|file| file.file_name().to_string_lossy().into_owned())
-            .filter(|name| is_wiki_page_name(name))
-            .map(|name| join(pages, &name))
-            .collect();
-        paths.sort_by(|a, b| utf16_cmp(a, b));
-        paths
+        let mut paths = Vec::new();
+        for file in entries {
+            let file = file.map_err(|e| fs_error(&e, pages))?;
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            if is_wiki_page_name(&name)
+                && file.file_type().map_err(|e| fs_error(&e, pages))?.is_file()
+            {
+                paths.push(join(pages, &name));
+            }
+        }
+        Ok(Some(paths))
     }
 
     fn read(&self, path: &str) -> Result<String, String> {
@@ -371,10 +375,12 @@ pub fn memory_files(root: &str, store: &dyn MemoryStore) -> Result<Vec<MemoryFil
 /// The pages directly in the wiki's page directory. Anything in a
 /// subdirectory (an `inbox/` of notes not yet compiled) is not a page. Paths
 /// compare in the platform's separator, so `/` and `\` both match on Windows.
-pub fn wiki_pages(pages: &str, store: &dyn MemoryStore) -> Vec<MemoryFile> {
+pub fn wiki_pages(pages: &str, store: &dyn MemoryStore) -> Result<Option<Vec<MemoryFile>>, String> {
     let base = join(pages, "");
-    let mut paths: Vec<String> = store
-        .glob_wiki(pages)
+    let Some(listed) = store.glob_wiki(pages)? else {
+        return Ok(None);
+    };
+    let mut paths: Vec<String> = listed
         .into_iter()
         .filter(|path| {
             join(path, "")
@@ -384,15 +390,17 @@ pub fn wiki_pages(pages: &str, store: &dyn MemoryStore) -> Vec<MemoryFile> {
         })
         .collect();
     paths.sort_by(|a, b| utf16_cmp(a, b));
-    paths
-        .into_iter()
-        .map(|path| MemoryFile {
-            project: "wiki".into(),
-            name: basename(&path),
-            path,
-            source: Source::Wiki,
-        })
-        .collect()
+    Ok(Some(
+        paths
+            .into_iter()
+            .map(|path| MemoryFile {
+                project: "wiki".into(),
+                name: basename(&path),
+                path,
+                source: Source::Wiki,
+            })
+            .collect(),
+    ))
 }
 
 /// Every file a memory search reads: the memory files, then the wiki pages.
@@ -403,7 +411,9 @@ pub fn corpus(
 ) -> Result<Vec<MemoryFile>, String> {
     let mut files = memory_files_beside_wiki(root, wiki, store)?;
     if let Some(pages) = wiki {
-        files.extend(wiki_pages(pages, store));
+        if let Some(listed) = wiki_pages(pages, store)? {
+            files.extend(listed);
+        }
     }
     Ok(files)
 }

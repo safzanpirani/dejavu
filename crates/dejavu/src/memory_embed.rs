@@ -651,14 +651,23 @@ pub fn sync(
         now_ms,
     )?;
     if let Some(pages) = wiki {
-        let pages = sync_root(
-            database,
-            pages,
-            &memory::wiki_pages(pages, store),
-            rules,
-            store,
-            now_ms,
-        )?;
+        let listed = match memory::wiki_pages(pages, store)? {
+            Some(listed) => listed,
+            None => {
+                let cached: bool = database
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM memory_files WHERE root = ?)",
+                        [pages],
+                        |row| row.get(0),
+                    )
+                    .map_err(sql)?;
+                if cached {
+                    return Err(format!("wiki page directory is unavailable: {pages}"));
+                }
+                return Ok(stats);
+            }
+        };
+        let pages = sync_root(database, pages, &listed, rules, store, now_ms)?;
         stats.files += pages.files;
         stats.changed_files += pages.changed_files;
         stats.removed_files += pages.removed_files;
@@ -2195,13 +2204,15 @@ mod tests {
         }
         /// Every wiki file, inbox and index files included: the listing must
         /// drop what is not a page.
-        fn glob_wiki(&self, _pages: &str) -> Vec<String> {
-            self.0
-                .borrow()
-                .keys()
-                .filter(|path| path.starts_with("/wiki/"))
-                .cloned()
-                .collect()
+        fn glob_wiki(&self, _pages: &str) -> Result<Option<Vec<String>>, String> {
+            Ok(Some(
+                self.0
+                    .borrow()
+                    .keys()
+                    .filter(|path| path.starts_with("/wiki/"))
+                    .cloned()
+                    .collect(),
+            ))
         }
         fn read(&self, path: &str) -> Result<String, String> {
             self.0
@@ -3261,6 +3272,59 @@ mod tests {
     }
 
     #[test]
+    fn wiki_listing_failure_preserves_vectors_without_using_them() {
+        let dir = TempDir::new("dejavu-wiki-listing-").unwrap();
+        let pages = dir.path().join("pages");
+        let moved = dir.path().join("moved");
+        let root = dir.path().join("mem");
+        let index = dir.path().join("index.sqlite");
+        std::fs::create_dir(&pages).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            pages.join("disk.md"),
+            page("Disk", "Full disk", "", "The partition filled."),
+        )
+        .unwrap();
+        let options = SearchOptions {
+            wiki: Some(pages.to_str().unwrap().into()),
+            limit: 10,
+            ..Default::default()
+        };
+        let fake = Fake::new(false);
+        let search = || {
+            semantic_search(
+                "storage is full",
+                root.to_str().unwrap(),
+                &options,
+                &memory::Disk,
+                index.to_str().unwrap(),
+                &fake,
+                1,
+                10,
+            )
+        };
+        assert_eq!(search().unwrap().0.len(), 1);
+        fake.sent.borrow_mut().clear();
+        std::fs::rename(&pages, &moved).unwrap();
+        assert!(search().unwrap_err().contains(pages.to_str().unwrap()));
+        std::fs::write(&pages, "not a directory").unwrap();
+        assert!(search().unwrap_err().contains(pages.to_str().unwrap()));
+        assert!(fake.sent.borrow().is_empty());
+        std::fs::remove_file(&pages).unwrap();
+        std::fs::rename(&moved, &pages).unwrap();
+        assert_eq!(search().unwrap().0.len(), 1);
+        assert_eq!(fake.sent.borrow().len(), 1); // query, not passage
+        std::fs::remove_file(pages.join("disk.md")).unwrap();
+        assert!(search().unwrap().0.is_empty());
+        assert_eq!(
+            status(&open(&dir), &[pages.to_str().unwrap()])
+                .unwrap()
+                .files,
+            0
+        );
+    }
+
+    #[test]
     fn wiki_pages_are_embedded_and_found_but_gated_pages_never_leave() {
         let files = wiki_corpus();
         let dir = TempDir::new("dejavu-embed-").unwrap();
@@ -3522,7 +3586,7 @@ mod tests {
             fn glob(&self, root: &str) -> Result<Vec<String>, String> {
                 self.0.glob(root)
             }
-            fn glob_wiki(&self, pages: &str) -> Vec<String> {
+            fn glob_wiki(&self, pages: &str) -> Result<Option<Vec<String>>, String> {
                 self.0.glob_wiki(pages)
             }
             fn read(&self, _: &str) -> Result<String, String> {
@@ -3959,7 +4023,7 @@ mod tests {
             fn glob(&self, root: &str) -> Result<Vec<String>, String> {
                 self.0.glob(root)
             }
-            fn glob_wiki(&self, pages: &str) -> Vec<String> {
+            fn glob_wiki(&self, pages: &str) -> Result<Option<Vec<String>>, String> {
                 self.0.glob_wiki(pages)
             }
             fn read(&self, _: &str) -> Result<String, String> {
