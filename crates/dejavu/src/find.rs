@@ -761,6 +761,11 @@ pub fn find_sessions(
                 .collect();
             paths.sort();
             paths.dedup();
+            let mut metadata = HashMap::new();
+            for m in batches.iter().flat_map(|b| &b.matches) {
+                metadata.entry(m.path.as_str()).or_insert(m);
+            }
+            let mut short_batches = Vec::with_capacity(short_terms.len());
             for term_index in short_terms {
                 let term = &cleaned[term_index];
                 let mut rows = Vec::new();
@@ -797,19 +802,16 @@ pub fn find_sessions(
                     }
                     if count > 0 {
                         rows.push((path.clone(), count));
-                        if let Some(found) = batches
-                            .iter()
-                            .flat_map(|b| &b.matches)
-                            .find(|m| m.path == *path)
-                        {
+                        if let Some(&found) = metadata.get(path.as_str()) {
                             let mut found = found.clone();
                             found.count = count;
                             matches.push(found);
                         }
                     }
                 }
-                batches.push(batch(term_index, rows, matches, false, None));
+                short_batches.push(batch(term_index, rows, matches, false, None));
             }
+            batches.extend(short_batches);
         }
         if options.user_only {
             for batch in batches.iter_mut().filter(|b| !b.from_index) {
@@ -1245,6 +1247,48 @@ mod tests {
                 assert_eq!(m.date, format!("date{i}"));
             }
             assert_eq!((lookups, loaded), (n, n));
+        }
+    }
+
+    #[test]
+    fn mixed_direct_opencode_terms_keep_long_term_metadata() {
+        let mut backend = deps();
+        backend.stores = vec![TranscriptStore {
+            source: TranscriptSource::Opencode,
+            kind: StoreKind::Sqlite,
+            path: "/fake/oc.db".into(),
+        }];
+        backend.opencode_matches = (0..3)
+            .map(|i| StoreSearchMatch {
+                source: TranscriptSource::Opencode,
+                path: format!("opencode:///fake/oc.db#s{i}"),
+                project: format!("/work/{i}"),
+                date: format!("2026-09-0{}", i + 1),
+                count: 1,
+                snippets: vec![crate::types::TranscriptSnippet {
+                    role: "user".into(),
+                    text: "deploy rg go".into(),
+                }],
+            })
+            .collect();
+        let result = find_sessions(
+            &terms(&["deploy", "rg", "go"]),
+            &FindOptions {
+                no_index: true,
+                ..Default::default()
+            },
+            &backend,
+        )
+        .unwrap();
+        assert_eq!(result.hits.len(), 3);
+        for hit in result.hits {
+            let n = hit.path.chars().last().unwrap().to_digit(10).unwrap();
+            assert_eq!(hit.project, format!("/work/{n}"));
+            assert_eq!(hit.date, format!("2026-09-0{}", n + 1));
+            assert!(
+                hit.term_counts.get("rg").unwrap().user > 0
+                    && hit.term_counts.get("go").unwrap().user > 0
+            );
         }
     }
 
