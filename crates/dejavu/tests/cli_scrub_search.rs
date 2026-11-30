@@ -49,10 +49,12 @@ impl Store {
             "newreplacementmarker",
         ]);
         assert!(Path::new(result["backup"].as_str().unwrap()).is_file());
-        assert!(self.hits("oldmarker", source, &[]).is_empty());
-        let hits = self.hits("newreplacementmarker", source, &[]);
-        assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0]["count"], 1);
+        for flags in [&[][..], &["--tools"], &["--no-index"]] {
+            assert!(self.hits("oldmarker", source, flags).is_empty());
+            let hits = self.hits("newreplacementmarker", source, flags);
+            assert_eq!(hits.len(), 1);
+            assert_eq!(hits[0]["count"], 1);
+        }
     }
 }
 impl Drop for Store {

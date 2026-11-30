@@ -51,7 +51,7 @@ pub trait Backend: Sync {
                     .map(|file| file.path)
                     .collect()
             }
-            _ => scan::walk_files(root, |_| true)?,
+            _ => scan::jsonl_files(root)?,
         };
         let literals: Vec<scan::Literal> = queries.iter().map(|q| scan::Literal::new(q)).collect();
         scan::count_files(&literals, &files, max_parallel)
