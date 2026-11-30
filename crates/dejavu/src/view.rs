@@ -8,7 +8,7 @@
 
 use crate::js;
 use crate::opencode::{
-    OpenCodeLocator, open_opencode_database, opencode_schema, opencode_session_uses_v2,
+    OpenCodeLocator, legacy_only_clause, open_opencode_database, opencode_schema, order_hybrid,
     parse_opencode_locator,
 };
 use crate::paths::{compact_home, js_lower, project_from_transcript_path};
@@ -941,18 +941,23 @@ fn load_opencode_events(locator: &str) -> Result<LoadedEvents, String> {
     } = parse_opencode_locator(locator)?;
     let database = open_opencode_database(&database_path)?;
     let schema = opencode_schema(&database)?;
-    if opencode_session_uses_v2(&database, schema, &session_id)? {
-        return load_opencode_v2_events(&database, &session_id);
+    let mut v2 = if schema.v2 {
+        Some(load_opencode_v2_events(&database, &session_id)?)
+    } else {
+        None
+    };
+    if !schema.legacy {
+        return Ok(v2.expect("supported schema"));
     }
     let directory = session_directory(&database, "session", &session_id)?;
     let mut statement = database
-        .prepare(
+        .prepare(&format!(
             "SELECT m.id AS message_id, m.data AS message_data, p.id AS part_id, p.data AS part_data
       FROM message m
       JOIN part p ON p.message_id = m.id
-      WHERE m.session_id = ?1
-      ORDER BY m.time_created, m.id, p.time_created, p.id",
-        )
+      WHERE m.session_id = ?1 {}
+      ORDER BY m.time_created, m.id, p.time_created, p.id", legacy_only_clause(schema)
+            ))
         .map_err(|e| e.to_string())?;
     let rows = statement
         .query_map([&session_id], |row| {
@@ -1055,6 +1060,28 @@ fn load_opencode_events(locator: &str) -> Result<LoadedEvents, String> {
                 }
             }
             _ => {}
+        }
+    }
+    if let Some(mut loaded) = v2.take() {
+        if !loaded.events.is_empty() && !events.is_empty() {
+            loaded.events.append(&mut events);
+            order_hybrid(
+                &database,
+                &session_id,
+                &mut loaded.events,
+                |event| match &event.reference {
+                    Some(EventRef::Part { message_id, .. }) => message_id,
+                    Some(EventRef::SessionMessage {
+                        session_message_id, ..
+                    }) => session_message_id,
+                    _ => unreachable!("OpenCode event without a message"),
+                },
+            )?;
+            loaded.events = name_results(loaded.events);
+            return Ok(loaded);
+        }
+        if events.is_empty() {
+            return Ok(loaded);
         }
     }
     Ok(LoadedEvents {

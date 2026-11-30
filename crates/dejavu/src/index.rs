@@ -6,8 +6,8 @@
 
 use crate::js;
 use crate::opencode::{
-    OPENCODE_V2_FROM, OPENCODE_V2_TEXT, OPENCODE_V2_VISIBLE, iso_date_from_millis,
-    legacy_only_clause, open_opencode_database, opencode_locator, opencode_schema,
+    OPENCODE_V2_FROM, OPENCODE_V2_TEXT, iso_date_from_millis, legacy_only_clause,
+    open_opencode_database, opencode_locator, opencode_schema,
 };
 use crate::paths::{
     compact_home, date_from_path, js_lower, project_from_transcript_path,
@@ -33,7 +33,7 @@ use std::time::Instant;
 /// (4: Droid skill notifications are cut from user text; 5: Droid and Codex
 /// compaction summaries are indexed; 7: rows carry `time_ms` for same-day order;
 /// 8: Claude `api-request-blob` rows are not messages).
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 /// Bytes hashed at the start of each JSONL file to detect in-place rewrites versus appends.
 const HEAD_BYTES: u64 = 4096;
 /// Changed files are parsed in parallel in batches of at most this many files
@@ -177,10 +177,12 @@ CREATE TABLE message_rows (
     time_ms INTEGER NOT NULL DEFAULT 0,
     project TEXT NOT NULL,
     key TEXT NOT NULL DEFAULT '',
+    legacy_message TEXT,
     text TEXT NOT NULL
   );
 CREATE INDEX message_rows_path ON message_rows (path);
 CREATE INDEX message_rows_store_key ON message_rows (store, key);
+CREATE INDEX message_rows_legacy ON message_rows (store, legacy_message) WHERE legacy_message IS NOT NULL;
 CREATE VIRTUAL TABLE messages USING fts5(text, content='message_rows', content_rowid='id', tokenize='trigram');
 CREATE TRIGGER message_rows_ai AFTER INSERT ON message_rows BEGIN
     INSERT INTO messages(rowid, text) VALUES (new.id, new.text);
@@ -1067,6 +1069,7 @@ fn js_number_of(value: ValueRef<'_>) -> f64 {
 
 struct OpenCodePartRow {
     part_id: String,
+    legacy_message: Option<String>,
     time_updated: SqlValue,
     part_id_value: SqlValue,
     session_id: String,
@@ -1111,8 +1114,7 @@ pub(crate) fn repair_scrubbed_locator(
     Ok(())
 }
 
-/// v2 rows are keyed by message id under this prefix. A session that first appears in session_message
-/// drops its earlier legacy rows, which carry bare part ids.
+/// v2 message keys are distinct from legacy part keys.
 const V2_KEY_PREFIX: &str = "v2:";
 
 fn refresh_opencode_store(
@@ -1140,10 +1142,10 @@ fn refresh_opencode_store(
         };
         let sql = format!(
             "SELECT sm.id AS part_id, sm.time_updated, s.id AS session_id, s.directory, s.title, s.time_updated AS session_updated,
-             sm.type AS role, {OPENCODE_V2_TEXT} AS text
+             sm.type AS role, {OPENCODE_V2_TEXT} AS text, NULL AS legacy_message
       FROM {OPENCODE_V2_FROM}
       JOIN session_v2 s ON s.id = sm.session_id
-      WHERE {changed} AND {OPENCODE_V2_VISIBLE}
+      WHERE {changed}
       ORDER BY sm.time_updated, sm.id, item.key"
         );
         indexed += refresh_opencode_rows(
@@ -1165,7 +1167,7 @@ fn refresh_opencode_store(
         };
         let sql = format!(
             "SELECT p.id AS part_id, p.time_updated, s.id AS session_id, s.directory, s.title, s.time_updated AS session_updated,
-             json_extract(m.data, '$.role') AS role, json_extract(p.data, '$.text') AS text
+             json_extract(m.data, '$.role') AS role, json_extract(p.data, '$.text') AS text, m.id AS legacy_message
       FROM part p
       JOIN message m ON m.id = p.message_id
       JOIN session s ON s.id = p.session_id
@@ -1173,7 +1175,7 @@ fn refresh_opencode_store(
         AND json_extract(p.data, '$.type') = 'text'
         {}
       ORDER BY p.time_updated, p.id",
-            legacy_only_clause(schema, "p.session_id")
+            legacy_only_clause(schema)
         );
         indexed +=
             refresh_opencode_rows(&transaction, store, &store.path, "", &source, &sql, session)?;
@@ -1218,6 +1220,7 @@ fn refresh_opencode_rows(
                 };
                 Ok(OpenCodePartRow {
                     part_id: js_text(row.get_ref(0)?),
+                    legacy_message: row.get(8)?,
                     part_id_value: row.get(0)?,
                     time_updated: row.get(1)?,
                     session_id: js_text(row.get_ref(2)?),
@@ -1237,18 +1240,15 @@ fn refresh_opencode_rows(
     let mut indexed = 0;
     {
         let mut insert = transaction
-            .prepare_cached("INSERT INTO message_rows (store, path, source, role, date, time_ms, project, key, text) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+            .prepare_cached("INSERT INTO message_rows (store, path, source, role, date, time_ms, project, key, text, legacy_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .map_err(sql_error)?;
         let mut remove = transaction
             .prepare_cached("DELETE FROM message_rows WHERE store = ? AND key = ?")
             .map_err(sql_error)?;
         let mut remove_legacy = transaction
-            .prepare_cached(&format!(
-                "DELETE FROM message_rows WHERE store = ? AND path = ? AND key NOT LIKE '{V2_KEY_PREFIX}%'"
-            ))
+            .prepare_cached("DELETE FROM message_rows WHERE store = ? AND legacy_message = ?")
             .map_err(sql_error)?;
         let mut cleared: HashSet<String> = HashSet::new();
-        let mut sessions: HashSet<String> = HashSet::new();
         for row in &rows {
             let key = format!("{key_prefix}{}", row.part_id);
             let path = opencode_locator(&store.path, &row.session_id);
@@ -1257,11 +1257,11 @@ fn refresh_opencode_rows(
                 remove
                     .execute(params![store.path, key])
                     .map_err(sql_error)?;
-            }
-            if !key_prefix.is_empty() && sessions.insert(path.clone()) {
-                remove_legacy
-                    .execute(params![store.path, path])
-                    .map_err(sql_error)?;
+                if row.legacy_message.is_none() {
+                    remove_legacy
+                        .execute(params![store.path, row.part_id])
+                        .map_err(sql_error)?;
+                }
             }
             if row.text.is_empty() {
                 continue;
@@ -1285,7 +1285,8 @@ fn refresh_opencode_rows(
                     row.session_updated as i64,
                     compact_home(project),
                     key,
-                    row.text
+                    row.text,
+                    row.legacy_message
                 ])
                 .map_err(sql_error)?;
             indexed += 1;
@@ -2219,7 +2220,7 @@ mod tests {
     }
 
     #[test]
-    fn indexes_v2_session_message_rows_and_drops_legacy_rows_once_a_session_moves_to_v2() {
+    fn hybrid_index_replaces_only_migrated_messages() {
         let root = temp_root("opencode-v2");
         let database_path = format!("{root}/opencode.db");
         let index = format!("{root}/index.sqlite");
@@ -2271,7 +2272,9 @@ mod tests {
         let first = |limit: usize| {
             search_transcript_index_matches("needle", &stores, &index, 40, limit).unwrap()
         };
-        assert_eq!(refresh(&stores, &index).indexed, 1);
+        database.execute_batch(r#"INSERT INTO message VALUES ('msg_v1','ses_1',2,'{"role":"user"}');
+            INSERT INTO part VALUES ('prt_old','msg_v1','ses_1',2,2,'{"type":"text","text":"stale duplicate"}');"#).unwrap();
+        assert_eq!(refresh(&stores, &index).indexed, 2);
         assert_eq!(first(3)[0].matched.count, 1);
 
         database
@@ -2300,8 +2303,21 @@ mod tests {
         assert_eq!(refresh(&stores, &index).indexed, 3);
         let matches = first(5);
         assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].matched.count, 3);
-        assert_eq!(matches[0].matched.date, "2026-09-01");
+        assert_eq!(matches[0].matched.count, 4);
+        assert!(
+            search_transcript_index_matches("stale duplicate", &stores, &index, 40, 1)
+                .unwrap()
+                .is_empty()
+        );
+        let cold = format!("{root}/cold.sqlite");
+        refresh(&stores, &cold);
+        assert_eq!(
+            search_transcript_index_matches("needle", &stores, &cold, 40, 5).unwrap()[0]
+                .matched
+                .count,
+            4
+        );
+        assert_eq!(matches[0].matched.date, "2026-08-04"); // earliest matching row, including legacy
         let mut texts: Vec<&str> = matches[0]
             .matched
             .snippets
@@ -2309,7 +2325,15 @@ mod tests {
             .map(|s| s.text.as_str())
             .collect();
         texts.sort();
-        assert_eq!(texts, ["Needle again", "Needle answer", "Needle question"]);
+        assert_eq!(
+            texts,
+            [
+                "Needle again",
+                "Needle answer",
+                "Needle legacy",
+                "Needle question"
+            ]
+        );
 
         // A streamed assistant message is re-read whole when its time_updated moves.
         insert(
@@ -2321,7 +2345,7 @@ mod tests {
             r#"{"content":[{"type":"text","text":"Needle final"}]}"#,
         );
         assert_eq!(refresh(&stores, &index).indexed, 1);
-        assert_eq!(first(3)[0].matched.count, 2);
+        assert_eq!(first(3)[0].matched.count, 3);
         assert_eq!(refresh(&stores, &index).indexed, 0);
         drop(database);
         std::fs::remove_dir_all(&root).unwrap();

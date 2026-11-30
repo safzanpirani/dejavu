@@ -79,8 +79,7 @@ fn encode_sqlite_uri_path(path: &str) -> String {
 
 /// Which OpenCode schemas a database holds. Legacy stores keep text in `part`
 /// rows under `message` and `session`; v2 stores keep one JSON row per message in
-/// `session_message` under `session_v2`. A migrated store can hold both; a session
-/// with any `session_message` row is read from v2 only.
+/// `session_message` under `session_v2`. In hybrid stores v2 wins per message id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OpenCodeSchema {
     pub legacy: bool,
@@ -121,36 +120,41 @@ pub const OPENCODE_V2_TEXT: &str = "CASE WHEN sm.type = 'user' THEN json_extract
 /// Restricts v2 rows to user and assistant messages.
 pub const OPENCODE_V2_VISIBLE: &str = "sm.type IN ('user', 'assistant')";
 
-/// `legacyOnlyClause(schema, column)`: in a hybrid store, excludes legacy rows of
-/// sessions that have moved to `session_message`.
-pub fn legacy_only_clause(schema: OpenCodeSchema, session_column: &str) -> String {
+/// All legacy queries join the `message` table as `m`.
+pub fn legacy_only_clause(schema: OpenCodeSchema) -> &'static str {
     if schema.v2 {
-        format!(
-            "AND NOT EXISTS (SELECT 1 FROM session_message v2 WHERE v2.session_id = {session_column})"
-        )
+        "AND NOT EXISTS (SELECT 1 FROM session_message v2 WHERE v2.id = m.id)"
     } else {
-        String::new()
+        ""
     }
 }
 
-/// `openCodeSessionUsesV2`: whether a session is read from `session_message`.
-pub fn opencode_session_uses_v2(
-    database: &Connection,
-    schema: OpenCodeSchema,
-    session_id: &str,
-) -> Result<bool, String> {
-    if !schema.v2 {
-        return Ok(false);
-    }
-    database
-        .query_row(
-            "SELECT 1 FROM session_message WHERE session_id = ?1 LIMIT 1",
-            [session_id],
-            |_| Ok(()),
+/// Only mixed sessions need an ordering pass. Stable sorting preserves the order
+/// of parts/items within each message, including tool call/result pairs.
+pub(crate) fn order_hybrid<T>(
+    db: &Connection,
+    session: &str,
+    rows: &mut [T],
+    id: impl Fn(&T) -> &str,
+) -> Result<(), String> {
+    let mut statement = db
+        .prepare(
+            "SELECT id FROM (
+        SELECT m.id, m.time_created, 0 AS seq FROM message m WHERE m.session_id = ?1
+        AND NOT EXISTS (SELECT 1 FROM session_message sm WHERE sm.id = m.id)
+        UNION ALL SELECT id, time_created, seq FROM session_message WHERE session_id = ?1
+    ) ORDER BY time_created, seq, id",
         )
-        .optional()
-        .map(|row| row.is_some())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let ids = statement
+        .query_map([session], |r| r.get::<_, String>(0))
+        .map_err(|e| e.to_string())?;
+    let mut order = HashMap::new();
+    for (i, item) in ids.enumerate() {
+        order.insert(item.map_err(|e| e.to_string())?, i);
+    }
+    rows.sort_by_key(|r| order.get(id(r)).copied().unwrap_or(usize::MAX));
+    Ok(())
 }
 
 /// `opencode://<encodeURI(db)>#<encodeURIComponent(session)>`. A Windows path
@@ -425,7 +429,7 @@ pub fn search_opencode_store(
         WHERE json_extract(p.data, '$.type') = 'text'
           AND instr(lower(json_extract(p.data, '$.text')), lower(?1)) > 0
           {}",
-            legacy_only_clause(schema, "p.session_id")
+            legacy_only_clause(schema)
         );
         rows.extend(search_rows(&database, &sql, query)?);
     }
@@ -512,7 +516,7 @@ pub fn load_opencode_messages(locator: &str) -> Result<Vec<RecallMessage>, Strin
     let database = open_opencode_database(&database_path)?;
     let schema = opencode_schema(&database)?;
     let mut rows: Vec<(String, String, String)> = Vec::new();
-    if opencode_session_uses_v2(&database, schema, &session_id)? {
+    if schema.v2 {
         let sql = format!(
             "SELECT sm.id AS message_id, sm.type AS role, {OPENCODE_V2_TEXT} AS text
         FROM {OPENCODE_V2_FROM}
@@ -536,15 +540,17 @@ pub fn load_opencode_messages(locator: &str) -> Result<Vec<RecallMessage>, Strin
         for row in mapped {
             rows.extend(row.map_err(|e| e.to_string())?);
         }
-    } else if schema.legacy {
+    }
+    let v2_rows = rows.len();
+    if schema.legacy {
         let mut statement = database
-            .prepare(
+            .prepare(&format!(
                 "SELECT m.id AS message_id, json_extract(m.data, '$.role') AS role, p.data AS part_data
       FROM message m
       JOIN part p ON p.message_id = m.id
-      WHERE m.session_id = ?1
-      ORDER BY m.time_created, m.id, p.time_created, p.id",
-            )
+      WHERE m.session_id = ?1 {}
+      ORDER BY m.time_created, m.id, p.time_created, p.id", legacy_only_clause(schema)
+            ))
             .map_err(|e| e.to_string())?;
         let mapped = statement
             .query_map([&session_id], |row| {
@@ -563,6 +569,9 @@ pub fn load_opencode_messages(locator: &str) -> Result<Vec<RecallMessage>, Strin
         for row in mapped {
             rows.extend(row.map_err(|e| e.to_string())?);
         }
+    }
+    if v2_rows != 0 && rows.len() > v2_rows {
+        order_hybrid(&database, &session_id, &mut rows, |row| &row.0)?;
     }
     Ok(group_messages(rows))
 }
@@ -791,7 +800,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_each_session_of_a_hybrid_store_from_one_schema_only() {
+    fn hybrid_store_merges_by_message_id() {
         let path = temp_db("hybrid");
         let db = Connection::open(&path).unwrap();
         create_legacy_tables(&db);
@@ -830,6 +839,9 @@ mod tests {
         )
         .unwrap();
         insert_v2_messages(&db, "ses_moved");
+        db.execute_batch(r#"UPDATE message SET time_created = -1 WHERE session_id = 'ses_moved';
+            INSERT INTO message VALUES ('msg_v1','ses_moved',0,'{"role":"user"}');
+            INSERT INTO part VALUES ('duplicate','msg_v1','ses_moved',0,'{"type":"text","text":"Needle stale"}');"#).unwrap();
         drop(db);
         let matches = search_opencode_store("needle", &path, 10, 5).unwrap();
         let mut by_session: Vec<(String, usize)> = matches
@@ -839,7 +851,7 @@ mod tests {
         by_session.sort();
         assert_eq!(
             by_session,
-            [("ses_moved".to_string(), 3), ("ses_old".to_string(), 1)]
+            [("ses_moved".to_string(), 4), ("ses_old".to_string(), 1)]
         );
         let old = load_opencode_messages(&opencode_locator(&path, "ses_old")).unwrap();
         assert_eq!(
@@ -851,8 +863,10 @@ mod tests {
         assert_eq!(
             load_opencode_messages(&opencode_locator(&path, "ses_moved"))
                 .unwrap()
-                .len(),
-            2
+                .iter()
+                .map(|m| m.content[0].text().unwrap())
+                .collect::<Vec<_>>(),
+            ["Needle legacy", "Needle question", "Needle answer"]
         );
         cleanup(&path);
     }
