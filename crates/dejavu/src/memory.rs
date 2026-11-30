@@ -408,14 +408,16 @@ pub fn corpus(
     root: &str,
     wiki: Option<&str>,
     store: &dyn MemoryStore,
-) -> Result<Vec<MemoryFile>, String> {
+) -> Result<(Vec<MemoryFile>, Option<String>), String> {
     let mut files = memory_files_beside_wiki(root, wiki, store)?;
     if let Some(pages) = wiki {
-        if let Some(listed) = wiki_pages(pages, store)? {
-            files.extend(listed);
+        match wiki_pages(pages, store) {
+            Ok(Some(listed)) => files.extend(listed),
+            Ok(None) => (),
+            Err(error) => return Ok((files, Some(error))),
         }
     }
-    Ok(files)
+    Ok((files, None))
 }
 
 /// The memory files under `root`. When the wiki is read too, a missing
@@ -716,7 +718,7 @@ pub fn search_memories(
     root: &str,
     options: &SearchOptions,
     store: &dyn MemoryStore,
-) -> Result<Vec<MemoryMatch>, String> {
+) -> Result<(Vec<MemoryMatch>, Option<String>), String> {
     let mut terms: Vec<String> = Vec::new();
     for term in query.split_whitespace().map(str::to_lowercase) {
         if !terms.contains(&term) {
@@ -729,7 +731,8 @@ pub fn search_memories(
     let phrase = (terms.len() > 1).then(|| terms.join(" "));
     let project = options.project.as_deref().map(str::to_lowercase);
     let mut ranked = Vec::new();
-    for file in corpus(root, options.wiki.as_deref(), store)? {
+    let (files, wiki_error) = corpus(root, options.wiki.as_deref(), store)?;
+    for file in files {
         if file.source == Source::Memory
             && project
                 .as_deref()
@@ -813,11 +816,14 @@ pub fn search_memories(
             .then_with(|| b.count.cmp(&a.count))
             .then_with(|| locale_compare(&a.path, &b.path))
     });
-    Ok(ranked
-        .into_iter()
-        .take(options.limit)
-        .map(|(_, found)| found)
-        .collect())
+    Ok((
+        ranked
+            .into_iter()
+            .take(options.limit)
+            .map(|(_, found)| found)
+            .collect(),
+        wiki_error,
+    ))
 }
 
 /// The lines of a memory file, as search and chunking split them.
@@ -1017,7 +1023,7 @@ mod tests {
 
     #[test]
     fn searches_every_project_and_ranks_by_occurrence_count() {
-        let result = search_memories("production", "/mem", &options(), &fake()).unwrap();
+        let (result, _) = search_memories("production", "/mem", &options(), &fake()).unwrap();
         let ranked: Vec<(&str, usize)> =
             result.iter().map(|m| (m.name.as_str(), m.count)).collect();
         assert_eq!(ranked, [("deploy.md", 2), ("MEMORY.md", 1)]);
@@ -1073,7 +1079,7 @@ mod tests {
 
     #[test]
     fn every_term_must_match_and_frontmatter_hits_outrank_body_counts() {
-        let result = search_memories("Staging DEPLOY", "/mem", &options(), &corpus()).unwrap();
+        let (result, _) = search_memories("Staging DEPLOY", "/mem", &options(), &corpus()).unwrap();
         let names: Vec<&str> = result.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, ["staging-deploy.md", "notes.md"]);
         assert_eq!(
@@ -1095,6 +1101,7 @@ mod tests {
         };
         let names: Vec<String> = search_memories("deploy", "/mem", &by_project, &corpus())
             .unwrap()
+            .0
             .into_iter()
             .map(|m| m.name)
             .collect();
@@ -1105,6 +1112,7 @@ mod tests {
         };
         let names: Vec<String> = search_memories("deploy", "/mem", &by_type, &corpus())
             .unwrap()
+            .0
             .into_iter()
             .map(|m| m.name)
             .collect();
@@ -1115,6 +1123,7 @@ mod tests {
         };
         let names: Vec<String> = search_memories("deploy", "/mem", &with_off, &corpus())
             .unwrap()
+            .0
             .into_iter()
             .map(|m| m.name)
             .collect();
@@ -1298,7 +1307,8 @@ mod tests {
         .unwrap();
         let missing = root.join("claude/projects").to_string_lossy().into_owned();
         let pages = pages.to_string_lossy().into_owned();
-        let files = super::corpus(&missing, Some(&pages), &Disk).unwrap();
+        let (files, warning) = super::corpus(&missing, Some(&pages), &Disk).unwrap();
+        assert!(warning.is_none());
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].source, Source::Wiki);
         assert!(super::corpus(&missing, None, &Disk).is_err());

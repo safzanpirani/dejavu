@@ -3484,6 +3484,7 @@ mod tests {
         let keyword = |query: &str, options: &SearchOptions| {
             memory::search_memories(query, "/mem", options, &files)
                 .unwrap()
+                .0
                 .into_iter()
                 .map(|found| found.label())
                 .collect::<Vec<_>>()

@@ -404,3 +404,50 @@ fn memory_search_and_embed_cover_wiki_pages_but_never_gated_ones() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn unreadable_wiki_does_not_disable_claude_keyword_results() {
+    let root = temp_root("unavailable-wiki");
+    let projects = root.join("projects");
+    let memory = projects.join("-proj/memory");
+    std::fs::create_dir_all(&memory).unwrap();
+    std::fs::write(memory.join("recover.md"), "safemarker").unwrap();
+    let wiki = root.join("wiki");
+    std::fs::create_dir(&wiki).unwrap();
+    let pages = wiki.join("pages");
+    std::fs::write(&pages, "not a directory").unwrap();
+    for semantic in [false, true] {
+        let mut cmd = dejavu();
+        cmd.args([
+            "memory",
+            "search",
+            "safemarker",
+            "--root",
+            projects.to_str().unwrap(),
+            "--json",
+        ])
+        .env("WIKI_HOME", &wiki)
+        .env("DEJAVU_INDEX_PATH", root.join("cache.sqlite"));
+        if semantic {
+            cmd.env("DEJAVU_EMBED_KEY", "synthetic-fixture-key")
+                .env("DEJAVU_EMBED_URL", "http://127.0.0.1:1");
+        } else {
+            cmd.arg("--no-semantic");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let hits: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 1);
+        assert_eq!(hits[0]["name"], "recover.md");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("wiki unavailable") && stderr.contains(pages.to_str().unwrap()),
+            "{stderr}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

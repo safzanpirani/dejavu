@@ -43,18 +43,28 @@ fn search(
     } else {
         None
     };
-    let Some(config) = config else {
-        return Ok(memory_embed::keyword_only(memory::search_memories(
-            query, root, options, &Disk,
-        )?));
-    };
     // Fusion reads deeper into both rankings than it returns.
-    let depth = options.limit.max(10) * 2;
+    let depth = if config.is_some() {
+        options.limit.max(10) * 2
+    } else {
+        options.limit
+    };
     let wide = memory::SearchOptions {
         limit: depth,
         ..options.clone()
     };
-    let mut keyword = memory::search_memories(query, root, &wide, &Disk)?;
+    let (mut keyword, warning) = memory::search_memories(query, root, &wide, &Disk)?;
+    if let Some(error) = warning {
+        note(
+            common,
+            &format!("wiki unavailable, showing Claude keyword results: {error}"),
+        );
+        keyword.truncate(options.limit);
+        return Ok(memory_embed::keyword_only(keyword));
+    }
+    let Some(config) = config else {
+        return Ok(memory_embed::keyword_only(keyword));
+    };
     let embedder = HttpEmbedder::new(config);
     match memory_embed::semantic_search(
         query,
@@ -191,7 +201,11 @@ fn embed_command(mut args: Args, root: &str, common: Common) -> Outcome {
 /// How many files each rule action covers.
 fn rules_summary(root: &str, wiki: &str, rules: &Rules) -> Result<String, String> {
     let mut counts = [0usize; 3];
-    for file in memory::corpus(root, Some(wiki), &Disk)? {
+    let (files, warning) = memory::corpus(root, Some(wiki), &Disk)?;
+    if let Some(error) = warning {
+        return Err(error);
+    }
+    for file in files {
         if let Some(action) = rules.action_for(&file) {
             counts[action as usize] += 1;
         }
