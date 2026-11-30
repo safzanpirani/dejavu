@@ -582,7 +582,7 @@ pub fn refresh_transcript_index(
     let mut skipped = Vec::new();
     for store in stores {
         let outcome = match store.kind {
-            StoreKind::Sqlite => refresh_opencode_store(&database, store, None),
+            StoreKind::Sqlite => refresh_opencode_store(&database, store),
             StoreKind::Jsonl => refresh_jsonl_store(&database, store, max_parallel),
         };
         match outcome {
@@ -1140,45 +1140,61 @@ pub(crate) fn repair_scrubbed_locator(
     source: TranscriptSource,
 ) -> Result<(), String> {
     let index = default_index_path();
-    if !std::path::Path::new(&index)
-        .try_exists()
-        .map_err(|e| e.to_string())?
+    if let Some(parent) = std::path::Path::new(&index)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
     {
-        return Ok(());
+        std::fs::create_dir_all(parent)
+            .map_err(|e| fs_error(&e, "mkdir", &parent.to_string_lossy()))?;
     }
     let database = open_index(&index)?;
     if source == TranscriptSource::Opencode {
         let loc = crate::opencode::parse_opencode_locator(locator)?;
-        let target = std::fs::canonicalize(&loc.database_path)
-            .map_err(|e| fs_error(&e, "stat", &loc.database_path))?;
-        // Store keys preserve OPENCODE_DB spelling; the locator parser normalizes it.
-        // Include checkpoints of sessions that previously had no searchable rows.
-        let mut stmt = database.prepare("SELECT DISTINCT store FROM message_rows WHERE source = 'opencode'
-            UNION SELECT store FROM opencode_cursors
-            UNION SELECT substr(store, 1, length(store)-length('#session_message')) FROM opencode_cursors WHERE substr(store,-length('#session_message')) = '#session_message'").map_err(sql_error)?;
-        let aliases: Vec<String> = stmt
-            .query_map([], |r| r.get(0))
-            .map_err(sql_error)?
-            .collect::<Result<_, _>>()
-            .map_err(sql_error)?;
-        for path in aliases {
-            if std::path::Path::new(&path) != std::path::Path::new(&loc.database_path)
-                && std::fs::canonicalize(&path).ok().as_ref() != Some(&target)
-            {
-                continue;
-            }
-            let store = TranscriptStore {
-                source,
-                kind: StoreKind::Sqlite,
-                path,
-            };
-            refresh_opencode_store(&database, &store, Some(&loc.session_id))?;
-        }
+        repair_opencode_session(&database, source, &loc)?;
     } else {
-        let path = crate::paths::resolve(locator);
-        purge_scrubbed_file(&database, &path)?;
+        purge_scrubbed_file(&database, &crate::paths::resolve(locator))?;
     }
     Ok(())
+}
+
+fn repair_opencode_session(
+    database: &Connection,
+    source: TranscriptSource,
+    loc: &crate::opencode::OpenCodeLocator,
+) -> Result<(), String> {
+    // Even with no aliases, modifying the index invalidates a concurrent
+    // refresh's cursor snapshot before it can publish pre-scrub source rows.
+    let tx =
+        rusqlite::Transaction::new_unchecked(database, rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+    tx.execute("INSERT INTO metadata(key,value) VALUES ('opencode_scrub_epoch',1) ON CONFLICT(key) DO UPDATE SET value=value+1", []).map_err(sql_error)?;
+    let target = std::fs::canonicalize(&loc.database_path)
+        .map_err(|e| fs_error(&e, "stat", &loc.database_path))?;
+    // Store keys preserve OPENCODE_DB spelling; the locator parser normalizes it.
+    // Include checkpoints of sessions that previously had no searchable rows.
+    let mut stmt = tx.prepare("SELECT DISTINCT store FROM message_rows WHERE source = 'opencode'
+            UNION SELECT store FROM opencode_cursors
+            UNION SELECT substr(store, 1, length(store)-length('#session_message')) FROM opencode_cursors WHERE substr(store,-length('#session_message')) = '#session_message'").map_err(sql_error)?;
+    let aliases: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .map_err(sql_error)?
+        .collect::<Result<_, _>>()
+        .map_err(sql_error)?;
+    drop(stmt);
+    for path in aliases {
+        if std::path::Path::new(&path) != std::path::Path::new(&loc.database_path)
+            && std::fs::canonicalize(&path).ok().as_ref() != Some(&target)
+        {
+            continue;
+        }
+        let store = TranscriptStore {
+            source,
+            kind: StoreKind::Sqlite,
+            path,
+        };
+        index_opencode_session_rows(&tx, &store, Some(&loc.session_id))?;
+    }
+    tx.commit().map_err(sql_error)
 }
 
 fn purge_scrubbed_file(database: &Connection, path: &str) -> Result<(), String> {
@@ -1197,11 +1213,20 @@ const V2_KEY_PREFIX: &str = "v2:";
 fn refresh_opencode_store(
     database: &Connection,
     store: &TranscriptStore,
-    session: Option<&str>,
 ) -> Result<(usize, usize), String> {
+    let transaction = database.unchecked_transaction().map_err(sql_error)?;
+    let indexed = index_opencode_session_rows(&transaction, store, None)?;
+    transaction.commit().map_err(sql_error)?;
+    Ok((indexed, 0))
+}
+
+fn index_opencode_session_rows(
+    transaction: &rusqlite::Transaction<'_>,
+    store: &TranscriptStore,
+    session: Option<&str>,
+) -> Result<usize, String> {
     let source = open_opencode_database(&store.path)?;
     let schema = opencode_schema(&source)?;
-    let transaction = database.unchecked_transaction().map_err(sql_error)?;
     if let Some(id) = session {
         transaction
             .execute(
@@ -1226,7 +1251,7 @@ fn refresh_opencode_store(
       ORDER BY sm.time_updated, sm.id, item.key"
         );
         indexed += refresh_opencode_rows(
-            &transaction,
+            transaction,
             store,
             &format!("{}#session_message", store.path),
             V2_KEY_PREFIX,
@@ -1255,10 +1280,9 @@ fn refresh_opencode_store(
             legacy_only_clause(schema)
         );
         indexed +=
-            refresh_opencode_rows(&transaction, store, &store.path, "", &source, &sql, session)?;
+            refresh_opencode_rows(transaction, store, &store.path, "", &source, &sql, session)?;
     }
-    transaction.commit().map_err(sql_error)?;
-    Ok((indexed, 0))
+    Ok(indexed)
 }
 
 fn refresh_opencode_rows(
@@ -2171,6 +2195,52 @@ mod tests {
         assert!(counts("private marker", &stores, &index).is_empty());
         assert_eq!(counts("cleaned marker", &stores, &index), [1]);
         drop(db);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn opencode_scrub_fences_a_cold_unpublished_cursor() {
+        let root = temp_root("cold-fence");
+        let path = format!("{root}/oc.db");
+        let index = format!("{root}/cache.sqlite");
+        let source = legacy_opencode(&path);
+        source.execute_batch(r#"INSERT INTO session VALUES ('s','/work','Test',1); INSERT INTO message VALUES ('m','s',1,'{"role":"user"}'); INSERT INTO part VALUES ('p','m','s',1,1,'{"type":"text","text":"secretmarker"}');"#).unwrap();
+        let store = store(TranscriptSource::Opencode, StoreKind::Sqlite, &path);
+        let reader = open_index(&index).unwrap();
+        let scrubber = open_index(&index).unwrap();
+        let stale = reader.unchecked_transaction().unwrap();
+        assert!(
+            !stale
+                .prepare("SELECT 1 FROM opencode_cursors")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        let before: String = source
+            .query_row("SELECT data FROM part", [], |r| r.get(0))
+            .unwrap();
+        assert!(before.contains("secretmarker"));
+        source
+            .execute(
+                "UPDATE part SET data=?",
+                [r#"{"type":"text","text":"cleanmarker"}"#],
+            )
+            .unwrap();
+        let loc = crate::opencode::parse_opencode_locator(&opencode_locator(&path, "s")).unwrap();
+        repair_opencode_session(&scrubber, store.source, &loc).unwrap();
+        let err = stale
+            .execute("INSERT INTO opencode_cursors VALUES (?,1,'p')", [&path])
+            .unwrap_err();
+        assert_eq!(
+            err.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy)
+        );
+        drop(stale);
+        let stores = [store];
+        refresh(&stores, &index);
+        assert!(counts("secretmarker", &stores, &index).is_empty());
+        assert_eq!(counts("cleanmarker", &stores, &index), [1]);
+        drop((source, reader, scrubber));
         std::fs::remove_dir_all(root).unwrap();
     }
 
