@@ -1119,12 +1119,31 @@ pub(crate) fn repair_scrubbed_locator(
     let database = open_index(&index)?;
     if source == TranscriptSource::Opencode {
         let loc = crate::opencode::parse_opencode_locator(locator)?;
-        let store = TranscriptStore {
-            source,
-            kind: StoreKind::Sqlite,
-            path: loc.database_path,
-        };
-        refresh_opencode_store(&database, &store, Some(&loc.session_id))?;
+        let target = std::fs::canonicalize(&loc.database_path)
+            .map_err(|e| fs_error(&e, "stat", &loc.database_path))?;
+        // Store keys preserve OPENCODE_DB spelling; the locator parser normalizes it.
+        // Include checkpoints of sessions that previously had no searchable rows.
+        let mut stmt = database.prepare("SELECT DISTINCT store FROM message_rows WHERE source = 'opencode'
+            UNION SELECT store FROM opencode_cursors
+            UNION SELECT substr(store, 1, length(store)-length('#session_message')) FROM opencode_cursors WHERE substr(store,-length('#session_message')) = '#session_message'").map_err(sql_error)?;
+        let aliases: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .map_err(sql_error)?
+            .collect::<Result<_, _>>()
+            .map_err(sql_error)?;
+        for path in aliases {
+            if std::path::Path::new(&path) != std::path::Path::new(&loc.database_path)
+                && std::fs::canonicalize(&path).ok().as_ref() != Some(&target)
+            {
+                continue;
+            }
+            let store = TranscriptStore {
+                source,
+                kind: StoreKind::Sqlite,
+                path,
+            };
+            refresh_opencode_store(&database, &store, Some(&loc.session_id))?;
+        }
     } else {
         let path = crate::paths::resolve(locator);
         let tx = database.unchecked_transaction().map_err(sql_error)?;

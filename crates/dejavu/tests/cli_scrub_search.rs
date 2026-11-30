@@ -16,10 +16,13 @@ impl Store {
         Self(root)
     }
     fn run(&self, args: &[&str]) -> Value {
+        self.run_with_db(args, &self.0.join("./oc.db"))
+    }
+    fn run_with_db(&self, args: &[&str], db: &Path) -> Value {
         let output = Command::new(env!("CARGO_BIN_EXE_dejavu"))
             .env("HOME", &self.0)
             .env("CLAUDE_CONFIG_DIR", self.0.join(".claude"))
-            .env("OPENCODE_DB", self.0.join("oc.db"))
+            .env("OPENCODE_DB", db)
             .env("DEJAVU_INDEX_PATH", self.0.join("index.db"))
             .env("DEJAVU_NO_UPDATE_CHECK", "1")
             .args(args)
@@ -93,7 +96,16 @@ fn scrub_reindexes_opencode_even_with_unchanged_cursors() {
             INSERT INTO message VALUES('msg','ses',1,1,'{"role":"user"}');
             INSERT INTO part VALUES('prt','ses','msg',1,1,'{"type":"text","text":"oldmarker"}');"# }).unwrap();
         drop(db);
+        let search = |term| store.run_with_db(&["search", term, "-s", "opencode"], &path);
+        assert_eq!(search("oldmarker")["matches"].as_array().unwrap().len(), 1);
         store.check_scrub(&format!("opencode://{}#ses", path.display()), "opencode");
+        assert!(
+            search("oldmarker")["matches"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(search("newreplacementmarker")["matches"][0]["count"], 1);
     }
 }
 
