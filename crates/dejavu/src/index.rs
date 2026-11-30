@@ -767,6 +767,7 @@ fn parse_file(
     }
     if let Some(previous) = previous
         && size as i64 > previous.size
+        && previous.indexed_bytes > 0 // offset zero still needs BOM decoding and project discovery
         && previous.indexed_bytes <= size as i64
     {
         let head = if previous.head_bytes > 0 {
@@ -2197,6 +2198,29 @@ mod tests {
             assert_eq!(refresh(&stores, &index).messages, 2);
             assert_eq!(counts("first marker", &stores, &index), [1]);
             assert_eq!(counts("😀 second marker", &stores, &index), [1]);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn partial_bom_prefixed_first_record_uses_the_full_parser() {
+        use std::io::Write;
+        let root = temp_root("bom-resume");
+        let stores = [store(TranscriptSource::Claude, StoreKind::Jsonl, &root)];
+        let index = format!("{root}/index.sqlite");
+        let path = format!("{root}/session.jsonl");
+        let line = format!("\u{feff}{}", claude_line("user", "bommarker"));
+        std::fs::write(&path, &line[..8]).unwrap();
+        assert_eq!(refresh(&stores, &index).messages, 0);
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&line.as_bytes()[8..])
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(refresh(&stores, &index).messages, 1);
+            assert_eq!(counts("bommarker", &stores, &index), [1]);
         }
         std::fs::remove_dir_all(root).unwrap();
     }
