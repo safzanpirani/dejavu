@@ -835,11 +835,16 @@ struct Job {
     previous: Option<FileRow>,
 }
 
+fn scrub_epoch(db: &Connection) -> Result<i64, String> {
+    db.query_row("SELECT coalesce((SELECT CAST(value AS INTEGER) FROM metadata WHERE key = 'jsonl_scrub_epoch'), 0)", [], |row| row.get(0)).map_err(sql_error)
+}
+
 fn refresh_jsonl_store(
     database: &Connection,
     store: &TranscriptStore,
     max_parallel: usize,
 ) -> Result<(usize, usize), String> {
+    let epoch = scrub_epoch(database)?;
     // SQLite sessions report their own size and change time; files are stat'ed.
     let virtual_files = if crate::virtual_store::is_virtual_source(store.source) {
         Some(crate::virtual_store::list(store.source, &store.path)?)
@@ -930,6 +935,7 @@ fn refresh_jsonl_store(
         write_batch(
             database,
             store,
+            epoch,
             batch[..ready]
                 .iter()
                 .zip(results.by_ref().take(ready).map(|r| r.ok().unwrap())),
@@ -965,9 +971,18 @@ fn refresh_jsonl_store(
 fn write_batch<'a>(
     database: &Connection,
     store: &TranscriptStore,
+    epoch: i64,
     items: impl Iterator<Item = (&'a Job, Parsed)>,
 ) -> Result<(), String> {
-    let transaction = database.unchecked_transaction().map_err(sql_error)?;
+    let transaction =
+        rusqlite::Transaction::new_unchecked(database, rusqlite::TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+    // A scrub may replace a file with identical size and timestamp. Its purge
+    // increments this generation under the same lock. Fall back to direct reads
+    // rather than publishing any work computed before that purge.
+    if scrub_epoch(&transaction)? != epoch {
+        return Err("transcripts changed during index refresh (scrub)".into());
+    }
     {
         let mut insert = transaction
             .prepare_cached(
@@ -983,6 +998,13 @@ fn write_batch<'a>(
             .map_err(sql_error)?;
         let source = store.source.as_str();
         for (job, parsed) in items {
+            if !crate::virtual_store::is_virtual_locator(&job.path) {
+                let stat = std::fs::metadata(&job.path)
+                    .map_err(|error| fs_error(&error, "stat", &job.path))?;
+                if stat.len() != job.size || mtime_ms(&stat) != job.mtime {
+                    return Err(format!("{} changed during index refresh", job.path));
+                }
+            }
             let mut insert_rows = |rows: &[Row]| -> Result<(), String> {
                 for row in rows {
                     insert
@@ -1146,14 +1168,19 @@ pub(crate) fn repair_scrubbed_locator(
         }
     } else {
         let path = crate::paths::resolve(locator);
-        let tx = database.unchecked_transaction().map_err(sql_error)?;
-        tx.execute("DELETE FROM files WHERE path = ?", [&path])
-            .map_err(sql_error)?;
-        tx.execute("DELETE FROM message_rows WHERE path = ?", [&path])
-            .map_err(sql_error)?;
-        tx.commit().map_err(sql_error)?;
+        purge_scrubbed_file(&database, &path)?;
     }
     Ok(())
+}
+
+fn purge_scrubbed_file(database: &Connection, path: &str) -> Result<(), String> {
+    let tx = database.unchecked_transaction().map_err(sql_error)?;
+    tx.execute("DELETE FROM files WHERE path = ?", [path])
+        .map_err(sql_error)?;
+    tx.execute("DELETE FROM message_rows WHERE path = ?", [path])
+        .map_err(sql_error)?;
+    tx.execute("INSERT INTO metadata(key,value) VALUES ('jsonl_scrub_epoch',1) ON CONFLICT(key) DO UPDATE SET value=value+1", []).map_err(sql_error)?;
+    tx.commit().map_err(sql_error)
 }
 
 /// v2 message keys are distinct from legacy part keys.
@@ -2114,6 +2141,42 @@ mod tests {
         assert_eq!(counts("alpha beta", &stores, &index), [1]);
         assert!(counts("alpha  beta", &stores, &index).is_empty());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn parsed_before_scrub_cannot_publish_after_purge() {
+        let root = temp_root("stale-scrub");
+        let store = store(TranscriptSource::Claude, StoreKind::Jsonl, &root);
+        let path = format!("{root}/stale.jsonl");
+        let index = format!("{root}/cache.sqlite");
+        let db = open_index(&index).unwrap();
+        std::fs::write(&path, claude_line("user", "private marker")).unwrap();
+        let stat = std::fs::metadata(&path).unwrap();
+        let job = Job {
+            path: path.clone(),
+            size: stat.len(),
+            mtime: mtime_ms(&stat),
+            previous: None,
+        };
+        let epoch = scrub_epoch(&db).unwrap();
+        let stale = parse_file(&path, store.source, job.size, job.mtime, None).unwrap();
+        // Hold the parsed work here while a second connection completes a scrub.
+        std::fs::write(&path, claude_line("user", "cleaned marker")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stat.modified().unwrap())
+            .unwrap();
+        purge_scrubbed_file(&open_index(&index).unwrap(), &path).unwrap();
+        assert!(write_batch(&db, &store, epoch, std::iter::once((&job, stale))).is_err());
+        assert_eq!(totals(&db).unwrap(), (0, 0));
+        let stores = [store];
+        refresh(&stores, &index);
+        assert!(counts("private marker", &stores, &index).is_empty());
+        assert_eq!(counts("cleaned marker", &stores, &index), [1]);
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
