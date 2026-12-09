@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Sessions run inside T3 Code (omp, Claude and Codex threads) read as what the user typed. T3 wraps every user message in its own instructions, runtime and workspace blocks; search, show, recall and the index now keep only the `<user_request>` text, so a search no longer matches T3's boilerplate in every T3 session and snippets show the request. The index rebuilds once (schema 12).
+
 ## 0.7.1
 
 - A `memory embed` or `memory search` that was killed or crashed no longer blocks embedding for 30 minutes. The next run sees that the process holding the embedding lock is gone and takes the lock over at once; it used to skip with "another dejavu process is embedding memory" until the lock expired.

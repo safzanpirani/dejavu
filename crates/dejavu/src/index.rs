@@ -32,8 +32,9 @@ use std::time::Instant;
 /// Bump when stored rows change, including how messages are extracted
 /// (4: Droid skill notifications are cut from user text; 5: Droid and Codex
 /// compaction summaries are indexed; 7: rows carry `time_ms` for same-day order;
-/// 8: Claude `api-request-blob` rows are not messages).
-pub const SCHEMA_VERSION: i64 = 11;
+/// 8: Claude `api-request-blob` rows are not messages; 12: T3 Code envelopes keep
+/// only the `<user_request>` text).
+pub const SCHEMA_VERSION: i64 = 12;
 /// Bytes hashed at the start of each JSONL file to detect in-place rewrites versus appends.
 const HEAD_BYTES: u64 = 4096;
 /// Changed files are parsed in parallel in batches of at most this many files

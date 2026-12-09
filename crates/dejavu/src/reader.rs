@@ -530,6 +530,19 @@ impl<const FULL: bool> Envelope<FULL> {
                 _ => true,
             });
         }
+        if self.role.0.as_deref() == Some("user") {
+            self.content.0.retain_mut(|block| match block {
+                RecallBlock::Text { text } => match t3_user_request(text) {
+                    Some(typed) if typed.is_empty() => false,
+                    Some(typed) => {
+                        *text = typed.to_string();
+                        true
+                    }
+                    None => true,
+                },
+                _ => true,
+            });
+        }
         self.into_recall()
     }
 
@@ -682,6 +695,29 @@ pub fn droid_user_text(text: &str) -> Option<&str> {
         None => text,
     };
     (!kept.trim_start_matches(crate::query::js_space).is_empty()).then_some(kept)
+}
+
+/// T3 Code wraps every user message an agent receives in harness context:
+/// `<t3_code_instructions>` first, the text the user typed in `<user_request>`,
+/// then runtime, PR-linking and workspace blocks. Every harness running inside
+/// T3 (omp, Claude, Codex) logs that whole envelope as user text, so search,
+/// show and recall keep only the typed request. `Some("")` is an envelope with
+/// no request (nothing the user wrote); `None` is text that is not an envelope.
+pub fn t3_user_request(text: &str) -> Option<&str> {
+    const OPEN: &str = "<user_request>";
+    let body = text.trim_start_matches(crate::query::js_space);
+    if !body.starts_with("<t3_code_instructions>") {
+        return None;
+    }
+    let Some(start) = body.find(OPEN).map(|at| at + OPEN.len()) else {
+        return Some("");
+    };
+    // The trailing blocks never contain the closing tag, so the last one ends the request
+    // even when the user's own text quotes it.
+    let end = body[start..]
+        .rfind("</user_request>")
+        .map_or(body.len(), |at| start + at);
+    Some(body[start..end].trim_matches(crate::query::js_space))
 }
 
 // ---------------------------------------------------------------------------
@@ -1818,6 +1854,44 @@ mod tests {
         assert!(
             extract_visible_message(&row.to_string(), TranscriptSource::Claude)
                 .is_some_and(|message| message.text.contains("<skill"))
+        );
+    }
+
+    #[test]
+    fn t3_envelopes_keep_only_the_typed_request() {
+        let envelope = "<t3_code_instructions>\n## T3 Code interaction mode: Default\nworktree rules\n</t3_code_instructions>\n\n<user_request>\nfix the build\n</user_request>\n\n<runtime_info>running in T3</runtime_info>\n\n<workspace_folders>\n- /repo\n</workspace_folders>";
+        assert_eq!(t3_user_request(envelope), Some("fix the build"));
+        assert_eq!(
+            t3_user_request("<t3_code_instructions>only context</t3_code_instructions>"),
+            Some("")
+        );
+        assert_eq!(t3_user_request("fix the build"), None);
+        // A quoted closing tag in the request stays in it.
+        let quoting = "<t3_code_instructions>x</t3_code_instructions><user_request>what does </user_request> mean?</user_request><runtime_info>y</runtime_info>";
+        assert_eq!(
+            t3_user_request(quoting),
+            Some("what does </user_request> mean?")
+        );
+
+        let user = |text: &str| {
+            json!({ "type": "message", "id": "a", "timestamp": "2026-12-09T08:00:00Z",
+            "message": { "role": "user", "content": [{ "type": "text", "text": text }] } })
+        };
+        for source in [TranscriptSource::Omp, TranscriptSource::Claude] {
+            let visible = extract_visible_message(&user(envelope).to_string(), source).unwrap();
+            assert_eq!(visible.text, "fix the build");
+            assert!(
+                extract_visible_message(
+                    &user("<t3_code_instructions>ctx</t3_code_instructions>").to_string(),
+                    source
+                )
+                .is_none()
+            );
+        }
+        let text = rows(&[user(envelope)]);
+        assert_eq!(
+            texts(&recall_messages_from_text(&text, TranscriptSource::Omp)),
+            ["fix the build"]
         );
     }
 
