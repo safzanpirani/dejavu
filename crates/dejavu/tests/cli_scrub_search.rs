@@ -143,8 +143,13 @@ fn scrub_reindexes_opencode_even_with_unchanged_cursors() {
             INSERT INTO part VALUES('prt','ses','msg',1,1,'{"type":"text","text":"oldmarker"}');"# }).unwrap();
         drop(db);
         let search = |term| store.run_with_db(&["search", term, "-s", "opencode"], &path);
-        assert_eq!(search("oldmarker")["matches"].as_array().unwrap().len(), 1);
-        store.check_scrub(&format!("opencode://{}#ses", path.display()), "opencode");
+        let found = search("oldmarker")["matches"].as_array().unwrap().clone();
+        assert_eq!(found.len(), 1);
+        // Scrub the locator search prints, so a Windows path is encoded the
+        // way users receive it (`opencode:///C:%5C...`).
+        let locator = found[0]["path"].as_str().unwrap();
+        assert!(locator.ends_with("oc.db#ses"), "{locator}");
+        store.check_scrub(locator, "opencode");
         assert!(
             search("oldmarker")["matches"]
                 .as_array()
