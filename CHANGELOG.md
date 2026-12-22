@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `query` and `profile --explain` say why Codex refused to start, for example that it is not logged in or cannot read its config. They used to print only the exit code and a hint to check the login and the model. Other Codex stderr stays hidden because it can contain the transcript.
+
 ## 0.7.1
 
 - A `memory embed` or `memory search` that was killed or crashed no longer blocks embedding for 30 minutes. The next run sees that the process holding the embedding lock is gone and takes the lock over at once; it used to skip with "another dejavu process is embedding memory" until the lock expired.
