@@ -349,11 +349,13 @@ pub fn complete_via_codex_with(
     let mut failed = None;
     let mut last_error = None;
     let mut completed = false;
+    let mut session_started = false;
     for line in String::from_utf8_lossy(&run.stdout).split('\n') {
         let Ok(serde_json::Value::Object(event)) = serde_json::from_str::<serde_json::Value>(line)
         else {
             continue;
         };
+        session_started = true;
         let kind = event.get("type").and_then(|kind| kind.as_str());
         // Event messages come from the model API, unlike stderr, which may log the prompt.
         match kind {
@@ -396,6 +398,9 @@ pub fn complete_via_codex_with(
     }
     let code = exit_code(run.status);
     if code != 0 {
+        if !session_started && let Some(cause) = startup_error(&run.stderr) {
+            return Err(format!("codex exec failed (exit {code}): {cause}"));
+        }
         return Err(format!(
             "codex exec failed (exit {code}); check codex login status and access to {model}"
         ));
@@ -462,6 +467,18 @@ fn codex_args(model: &str, output: &Path, effort: Option<&str>) -> Vec<String> {
     args
 }
 
+/// The `Error: …` line Codex prints when it stops before a session starts: no login, a
+/// bad config, an unknown flag. Any other stderr stays hidden, because it may log the prompt.
+fn startup_error(stderr: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .map(js_trim)
+        .find(|line| line.starts_with("Error") || line.starts_with("error:"))
+        .map(|line| {
+            crate::js::prefix(line.strip_prefix("Error: ").unwrap_or(line), 300).to_string()
+        })
+}
+
 fn event_message(value: Option<&serde_json::Value>) -> Option<String> {
     let text = js_trim(value?.as_str()?);
     (!text.is_empty()).then(|| crate::js::prefix(text, 300).to_string())
@@ -489,6 +506,14 @@ prompt=$(cat)
 case $mode in
   slow) sleep 10; exit 0 ;;
   fail) echo private-transcript-sentinel >&2; exit 3 ;;
+  no-login)
+    echo private-transcript-sentinel >&2
+    echo 'Error: Not logged in. Run `codex login` or set CODEX_API_KEY.' >&2
+    exit 1 ;;
+  crash)
+    echo '{"type":"thread.started","thread_id":"t"}'
+    echo 'Error: private-transcript-sentinel' >&2
+    exit 1 ;;
   missing) exit 0 ;;
   event-fail)
     printf 'partial answer' > "$out"
@@ -581,6 +606,17 @@ echo '{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_tokens"
         let error = run("fail", &Cancel::new(), 5000).unwrap_err();
         assert!(error.contains("codex exec failed (exit 3)"), "{error}");
         assert!(!error.contains("sentinel"));
+    }
+
+    #[test]
+    fn a_startup_failure_names_its_cause_and_a_later_one_keeps_stderr_hidden() {
+        assert_eq!(
+            run("no-login", &Cancel::new(), 5000).unwrap_err(),
+            "codex exec failed (exit 1): Not logged in. Run `codex login` or set CODEX_API_KEY."
+        );
+        let error = run("crash", &Cancel::new(), 5000).unwrap_err();
+        assert!(error.contains("check codex login status"), "{error}");
+        assert!(!error.contains("sentinel"), "{error}");
     }
 
     #[test]
