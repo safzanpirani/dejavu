@@ -22,6 +22,18 @@ fi
 install -m 0755 "$source_file" "$target"
 echo "installed $target"
 
+# The native upstream release omits this checkout's project-memory extension.
+# Install its dispatcher only when the native binary is already provisioned.
+if [ -x "$HOME/.local/share/dejavu/bin/dejavu" ]; then
+  launcher="$HOME/.local/bin/dejavu"
+  if [ -e "$launcher" ] && ! cmp -s "$repo_dir/adapters/dejavu-compat.sh" "$launcher"; then
+    cp -p "$launcher" "$launcher.bak-$(date +%Y%m%d-%H%M%S)"
+  fi
+  install -m 0755 "$repo_dir/adapters/dejavu-compat.sh" "$launcher"
+  ln -sfn dejavu "$HOME/.local/bin/deja"
+  echo "installed native release launcher with project-memory compatibility"
+fi
+
 cat <<'NOTE'
 
 Registered harness hooks that call this adapter (verified 2026-12-24):

@@ -8,6 +8,7 @@ same records. Adapters only add automatic injection on top of that baseline.
 | --- | --- |
 | `recall-hook/` | Rust crate for the `UserPromptSubmit`-style adapter: bounded project memory + transcript pointers |
 | `install.sh` | Builds the adapter with cargo and installs it to `~/.local/bin/dejavu-recall` (backs up any existing file) |
+| `dejavu-compat.sh` | Sends ordinary commands to the native release and `memory project` to the local Bun extension |
 
 ## Install
 
@@ -18,6 +19,15 @@ adapters/install.sh
 Override the destination with `DEJAVU_RECALL_TARGET`. The installed file is a
 build artifact — edit `adapters/recall-hook/src/main.rs` and re-run the installer.
 Harnesses run the installed program directly, not through an interpreter.
+
+The native upstream release v0.5.0 omits the local project-memory extension.
+The native binary lives at `~/.local/share/dejavu/bin/dejavu`. When that binary
+exists, the installer also installs `dejavu-compat.sh` as `~/.local/bin/dejavu`
+and links `deja` to it. The launcher runs native commands directly and sends
+`memory project` commands to `~/dejavu/src/cli.ts` through Bun. Keep this
+checkout available for those commands. `dejavu self-update` updates the native
+binary. The shared recall adapter uses the installed launcher, including when
+the harness provides a minimal `PATH`.
 
 ## What the adapter does
 
