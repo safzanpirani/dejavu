@@ -1,0 +1,15 @@
+[package]
+name = "dejavu-recall"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Prompt hook that injects project memory and past-session pointers from dejavu"
+publish = false
+
+[dependencies]
+serde_json = "1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

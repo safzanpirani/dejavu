@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Install the recall adapter to ~/.local/bin/dejavu-recall.
+# Build the recall adapter and install it to ~/.local/bin/dejavu-recall.
 #
-# The adapter is maintained in this repository; the installed copy is a build
-# artifact. Re-run this after editing adapters/recall-hook.py.
+# Needs cargo. Re-run this after editing adapters/recall-hook.
 set -euo pipefail
 
 repo_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-source_file="$repo_dir/adapters/recall-hook.py"
+crate_dir="$repo_dir/adapters/recall-hook"
+source_file="$crate_dir/target/release/dejavu-recall"
 target="${DEJAVU_RECALL_TARGET:-$HOME/.local/bin/dejavu-recall}"
 
-[ -f "$source_file" ] || { echo "missing $source_file" >&2; exit 1; }
+cargo build --release --locked --manifest-path "$crate_dir/Cargo.toml" --target-dir "$crate_dir/target"
 
 mkdir -p "$(dirname "$target")"
 
@@ -24,11 +24,10 @@ echo "installed $target"
 
 cat <<'NOTE'
 
-Registered harness hooks that call this adapter (verified 2026-09-21):
+Registered harness hooks that call this adapter (verified 2026-12-24):
   Claude Code  ~/.claude/settings.json        UserPromptSubmit
   Codex        ~/.codex/hooks.json            UserPromptSubmit
-  OpenCode     ~/.config/opencode/plugins/agent-overlay.ts   chat.message
-  Pi           ~/.pi/agent/extensions/agent-overlay.ts       before_agent_start
+  OpenCode     ~/.config/opencode/plugins/agent-overlay.ts   session.hook("prompt")
 Changing the adapter's contents needs no hook re-registration; Codex hashes the
-hook command string, not the script.
+hook command string, not the program.
 NOTE

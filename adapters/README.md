@@ -6,8 +6,8 @@ same records. Adapters only add automatic injection on top of that baseline.
 
 | File | Purpose |
 | --- | --- |
-| `recall-hook.py` | `UserPromptSubmit`-style adapter: bounded project memory + transcript pointers |
-| `install.sh` | Installs the adapter to `~/.local/bin/dejavu-recall` (backs up any existing file) |
+| `recall-hook/` | Rust crate for the `UserPromptSubmit`-style adapter: bounded project memory + transcript pointers |
+| `install.sh` | Builds the adapter with cargo and installs it to `~/.local/bin/dejavu-recall` (backs up any existing file) |
 
 ## Install
 
@@ -16,7 +16,8 @@ adapters/install.sh
 ```
 
 Override the destination with `DEJAVU_RECALL_TARGET`. The installed file is a
-build artifact — edit `adapters/recall-hook.py` and re-run the installer.
+build artifact — edit `adapters/recall-hook/src/main.rs` and re-run the installer.
+Harnesses run the installed program directly, not through an interpreter.
 
 ## What the adapter does
 
@@ -24,8 +25,9 @@ build artifact — edit `adapters/recall-hook.py` and re-run the installer.
    --query <terms> --budget-chars 2500 --json`, with a 2 s deadline. Exact-scoped
    to the project resolved from the workspace path; silent when the project is
    not initialized or nothing eligible matches.
-2. **Transcript pointers** — `dejavu find` across Claude, Codex, Pi, and
-   OpenCode transcripts, reduced to one short line and a locator per session.
+2. **Transcript pointers** — an indexed `dejavu` search for the longest signal
+   word across every harness's transcripts, with a 2 s deadline, reduced to one
+   short line and a locator per session.
    Requires at least three signal terms so short prompts cost nothing.
 
 The two sources are budgeted independently, and the whole injected string is
@@ -43,14 +45,14 @@ capped at 4,200 characters.
 see exactly what was injected, without asking a model what it can see. Anything
 other than `0`/`false`/`no`/`off` keeps a source enabled.
 
-Typical timings on this machine (1,000 indexed transcripts): project memory
-~35 ms, transcript pointers ~75 ms, both ~240 ms end to end.
+The two lookups run in parallel, and the indexed search takes most of the time.
 
 ## Contract
 
 - Fail open: missing binary, uninitialized project, timeout, invalid JSON, or
   database contention yields no context and exit 0.
-- Never writes memory and never refreshes the transcript index.
+- Never writes memory. The search refreshes the transcript index, as every
+  `dejavu` search does.
 - Never infers a path from prompt text; path scope only applies when a harness
   supplies the file being edited.
 - Stateless: repeated prompts may repeat context. It does not claim
@@ -58,7 +60,7 @@ Typical timings on this machine (1,000 indexed transcripts): project memory
 
 ## Registered harness hooks
 
-Audited on NANI 2026-09-21. Verify against installed versions before changing
+Audited on NANI 2026-12-24. Verify against installed versions before changing
 anything; these are the observed registrations, not a claim about upstream APIs.
 
 | Harness | Registration | Event |
@@ -66,10 +68,9 @@ anything; these are the observed registrations, not a claim about upstream APIs.
 | Claude Code | `~/.claude/settings.json` | `UserPromptSubmit` |
 | Codex | `~/.codex/hooks.json` | `UserPromptSubmit` (also trust-hashed in `~/.codex/config.toml`) |
 | OpenCode | `~/.config/opencode/plugins/agent-overlay.ts` | V2 plugin: `session.hook("prompt")` → `session.hook("context")` |
-| Pi | `~/.pi/agent/extensions/agent-overlay.ts` | `before_agent_start` |
 
-The OpenCode and Pi files also carry unrelated agent-overlay HUD reporting;
-only the recall half is documented here.
+The OpenCode file also carries unrelated agent-overlay HUD reporting; only the
+recall half is documented here.
 
 OpenCode V2 rejects V1 plugin implementations outright
 (`Plugin must export a default definition with an id and an effect or setup
