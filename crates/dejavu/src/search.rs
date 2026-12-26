@@ -380,11 +380,22 @@ pub fn search_sessions(
                 ),
             };
         }
-        let mut counts = backend
-            .count_files(&[needle], &store.path, store.source, max_parallel)
-            .ok()
-            .and_then(|mut lists| lists.pop())
-            .unwrap_or_default();
+        let mut counts =
+            match backend.count_files(&[needle], &store.path, store.source, max_parallel) {
+                Ok(mut lists) => lists.pop().unwrap_or_default(),
+                Err(error) => {
+                    return scan(
+                        Vec::new(),
+                        false,
+                        Vec::new(),
+                        Some(StoreDiagnostic {
+                            source: store.source,
+                            path: store.path.clone(),
+                            error,
+                        }),
+                    );
+                }
+            };
         counts.sort_by(|a, b| {
             b.count
                 .cmp(&a.count)

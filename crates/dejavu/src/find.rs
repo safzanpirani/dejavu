@@ -739,9 +739,25 @@ pub fn find_sessions(
         }
         if !direct_terms.is_empty() {
             let queries: Vec<&str> = direct_terms.iter().map(|&i| cleaned[i].as_str()).collect();
-            let lists = backend
-                .count_files(&queries, &store.path, store.source, max_parallel)
-                .unwrap_or_else(|_| vec![Vec::new(); queries.len()]);
+            let lists = match backend.count_files(&queries, &store.path, store.source, max_parallel)
+            {
+                Ok(lists) => lists,
+                Err(error) => {
+                    let mut skipped = batch(
+                        direct_terms[0],
+                        Vec::new(),
+                        Vec::new(),
+                        false,
+                        Some(StoreDiagnostic {
+                            source: store.source,
+                            path: store.path.clone(),
+                            error,
+                        }),
+                    );
+                    skipped.elapsed_ms = begun.elapsed().as_millis() as u64;
+                    return vec![skipped];
+                }
+            };
             for (&term_index, counts) in direct_terms.iter().zip(lists) {
                 let rows = counts
                     .into_iter()

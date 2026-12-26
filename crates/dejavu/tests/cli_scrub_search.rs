@@ -23,6 +23,7 @@ impl Store {
             .env("HOME", &self.0)
             .env("CLAUDE_CONFIG_DIR", self.0.join(".claude"))
             .env("CODEX_HOME", self.0.join(".codex"))
+            .env("HERMES_HOME", self.0.join(".hermes"))
             .env("OPENCODE_DB", db)
             .env("DEJAVU_INDEX_PATH", self.0.join("index.db"))
             .env("DEJAVU_NO_UPDATE_CHECK", "1")
@@ -158,6 +159,27 @@ fn scrub_reindexes_opencode_even_with_unchanged_cursors() {
                 .is_empty()
         );
         assert_eq!(search("newreplacementmarker")["matches"][0]["count"], 1);
+    }
+}
+
+#[test]
+fn unreadable_transcript_store_is_not_reported_as_searched() {
+    let store = Store::new("bad-hermes");
+    let dir = store.0.join(".hermes");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("state.db"), "not a database").unwrap();
+    for args in [
+        ["search", "needle", "-s", "hermes", "--tools"],
+        ["find", "needle", "-s", "hermes", "--no-index"],
+    ] {
+        let result = store.run(&args);
+        assert_eq!(result["sources"], json!([]), "{args:?}");
+        assert_eq!(result["skippedStores"][0]["source"], "hermes");
+        assert!(
+            result["skippedStores"][0]["error"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
     }
 }
 
