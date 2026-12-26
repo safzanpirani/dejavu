@@ -123,7 +123,11 @@ impl Backend for Disk {
 
 /// `Bun.file(path).slice(0, bytes).text()`.
 pub fn read_prefix(path: &str, bytes: u64) -> Result<String, String> {
-    use std::io::Read;
+    read_start(path, bytes, false)
+}
+
+fn read_start(path: &str, bytes: u64, complete_header: bool) -> Result<String, String> {
+    use std::io::{BufRead, BufReader, Read};
     if crate::virtual_store::is_virtual_locator(path) {
         let text = crate::virtual_store::render(path)?;
         let end = (bytes as usize).min(text.len());
@@ -133,24 +137,33 @@ pub fn read_prefix(path: &str, bytes: u64) -> Result<String, String> {
             .unwrap_or(0);
         return Ok(text[..end].to_string());
     }
-    let file =
+    let mut file =
         std::fs::File::open(path).map_err(|error| crate::reader::fs_error(&error, "open", path))?;
     let mut buffer = Vec::new();
-    file.take(bytes)
+    let read_error = |error| crate::reader::fs_error(&error, "read", path);
+    file.by_ref()
+        .take(bytes)
         .read_to_end(&mut buffer)
-        .map_err(|error| crate::reader::fs_error(&error, "read", path))?;
+        .map_err(read_error)?;
+    // Codex includes instructions and tool descriptions in its session_meta
+    // row. Cutting that JSON in half also discards the cwd at its beginning.
+    if complete_header && buffer.len() as u64 == bytes && !buffer.contains(&b'\n') {
+        BufReader::new(file)
+            .read_until(b'\n', &mut buffer)
+            .map_err(read_error)?;
+    }
     let text = String::from_utf8_lossy(&buffer);
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
 /// `readTranscriptProject(path, source)`: the cwd a JSONL transcript records in
-/// its first 128 KiB (see [`project_from_transcript_text`]); OpenCode, and
-/// transcripts without one, decode the path.
+/// its first 128 KiB or the full first row, whichever is longer. OpenCode and
+/// transcripts without a cwd decode the path.
 pub fn read_transcript_project(path: &str, source: TranscriptSource) -> String {
     if source == TranscriptSource::Opencode {
         return project_from_transcript_path(path, source);
     }
-    match read_prefix(path, 128 * 1024) {
+    match read_start(path, 128 * 1024, true) {
         Ok(text) => project_from_transcript_text(path, source, &text),
         Err(_) => "~".to_string(),
     }

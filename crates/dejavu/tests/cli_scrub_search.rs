@@ -22,6 +22,7 @@ impl Store {
         let output = Command::new(env!("CARGO_BIN_EXE_dejavu"))
             .env("HOME", &self.0)
             .env("CLAUDE_CONFIG_DIR", self.0.join(".claude"))
+            .env("CODEX_HOME", self.0.join(".codex"))
             .env("OPENCODE_DB", db)
             .env("DEJAVU_INDEX_PATH", self.0.join("index.db"))
             .env("DEJAVU_NO_UPDATE_CHECK", "1")
@@ -158,6 +159,21 @@ fn scrub_reindexes_opencode_even_with_unchanged_cursors() {
         );
         assert_eq!(search("newreplacementmarker")["matches"][0]["count"], 1);
     }
+}
+
+#[test]
+fn long_codex_session_header_keeps_project_in_tool_search() {
+    let store = Store::new("long-header");
+    let root = store.0.join(".codex/sessions");
+    fs::create_dir_all(&root).unwrap();
+    let header = json!({"type":"session_meta","payload":{"cwd":"/work/big-project",
+        "base_instructions":{"text":"x".repeat(150_000)}}});
+    let event = json!({"type":"response_item","payload":{"type":"function_call",
+        "name":"read","arguments":"{\"path\":\"needle.txt\"}","call_id":"call1"}});
+    fs::write(root.join("session.jsonl"), format!("{header}\n{event}\n")).unwrap();
+    let hits = store.hits("needle.txt", "codex", &["--tools", "-p", "big-project"]);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["project"], "/work/big-project");
 }
 
 #[test]
