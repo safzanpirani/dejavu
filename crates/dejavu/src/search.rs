@@ -214,17 +214,6 @@ fn on_or_after(date: Option<&str>, since: Option<&str>) -> bool {
     }
 }
 
-/// Whether a file was last written before `since`, so none of its messages can
-/// be newer. Unreadable metadata (virtual locators, fixtures) answers no.
-fn written_before(path: &str, since: &str) -> bool {
-    std::fs::metadata(path)
-        .and_then(|metadata| metadata.modified())
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .and_then(|elapsed| crate::view::iso_from_millis(elapsed.as_millis() as f64).ok())
-        .is_some_and(|iso| js::prefix(&iso, 10) < since)
-}
-
 /// JavaScript `String.prototype.trim()`.
 pub fn js_trim(text: &str) -> &str {
     text.trim_matches(|c: char| {
@@ -388,9 +377,6 @@ pub fn search_sessions(
                 .cmp(&a.count)
                 .then_with(|| locale_compare(&b.path, &a.path))
         });
-        if let Some(since) = since {
-            counts.retain(|item| !written_before(&item.path, since));
-        }
         scan(Vec::new(), false, counts, None)
     })?;
 
@@ -400,8 +386,11 @@ pub fn search_sessions(
         let mut project = None;
         let mut date = None;
         let mut need_matching_cwd = false;
+        let mut dated_count = 0;
         backend.visit_lines(needle, &item.path, usize::MAX, &mut |line| {
+            let mut eligible = false;
             let mut keep = |m: VisibleMessage| {
+                eligible = true;
                 if let Some(cwd) = m.project.filter(|p| !p.is_empty())
                     && (project.is_none()
                         || (need_matching_cwd && in_project(compact_home(&cwd), store.source)))
@@ -453,7 +442,11 @@ pub fn search_sessions(
                     })
                     .for_each(keep);
             }
-            snippets.len() < snippet_limit
+            // Several tool calls can share one matching JSONL line. A date
+            // filter counts that line once, independently of the snippet cap.
+            dated_count += usize::from(eligible);
+            since.is_some()
+                || snippets.len() < snippet_limit
                 || project.is_none()
                 || date.is_none()
                 || need_matching_cwd
@@ -471,7 +464,11 @@ pub fn search_sessions(
         Some(StoreSearchMatch {
             source: store.source,
             path: item.path.clone(),
-            count: item.count,
+            count: if since.is_some() {
+                dated_count
+            } else {
+                item.count
+            },
             date: date.unwrap_or_else(|| date_from_path(&item.path)),
             project,
             snippets,
@@ -483,7 +480,24 @@ pub fn search_sessions(
     loop {
         let mut tasks = Vec::new();
         for (at, scan) in scans.iter().enumerate() {
-            let wanted = cap.saturating_sub(file_matches[at].len());
+            let wanted = if since.is_some() {
+                // Raw counts only bound the filtered counts from above. Keep
+                // scanning through ties; a restored file's mtime is not its date.
+                let best = &mut file_matches[at];
+                best.sort_by(rank);
+                best.truncate(limit);
+                if best.len() == limit
+                    && scan
+                        .counts
+                        .get(next[at])
+                        .is_none_or(|next| next.count < best[limit - 1].count)
+                {
+                    continue;
+                }
+                cap.max(max_parallel)
+            } else {
+                cap.saturating_sub(file_matches[at].len())
+            };
             let end = next[at].saturating_add(wanted).min(scan.counts.len());
             tasks.extend(
                 scan.counts[next[at]..end]

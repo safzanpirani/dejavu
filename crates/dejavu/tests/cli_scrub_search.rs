@@ -188,6 +188,55 @@ fn tool_search_limits_visible_snippets_not_raw_lines_or_files() {
 }
 
 #[test]
+fn tool_search_since_counts_and_ranks_only_in_range_lines() {
+    let store = Store::new("tool-since");
+    let dir = store.0.join(".claude/projects/demo");
+    let line = |date| {
+        format!(
+            "{}\n",
+            json!({"type":"assistant","timestamp":date,
+        "message":{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"Read",
+            "input":{"path":"needle"}}]}})
+        )
+    };
+    let old = line("2025-01-01T00:00:00Z");
+    let recent = line("2026-01-01T00:00:00Z");
+    for i in 0..5 {
+        fs::write(dir.join(format!("old{i}.jsonl")), old.repeat(8) + &recent).unwrap();
+    }
+    let best = dir.join("best.jsonl");
+    fs::write(&best, recent.repeat(2)).unwrap();
+    // A restored transcript's mtime need not agree with its messages.
+    fs::File::options()
+        .write(true)
+        .open(&best)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(86400))
+        .unwrap();
+    for limit in ["1", "10"] {
+        let hits = store.hits(
+            "needle",
+            "claude",
+            &[
+                "--tools",
+                "--since",
+                "2025-12-01",
+                "--snippets",
+                "1",
+                "-n",
+                limit,
+            ],
+        );
+        assert_eq!(hits[0]["count"], 2);
+        assert!(hits[0]["path"].as_str().unwrap().ends_with("best.jsonl"));
+        if limit == "10" {
+            assert_eq!(hits.len(), 6);
+            assert!(hits[1..].iter().all(|hit| hit["count"] == 1));
+        }
+    }
+}
+
+#[test]
 fn two_unicode_scalars_do_not_require_an_fts_trigram() {
     let store = Store::new("unicode");
     let path = store.0.join(".claude/projects/demo/unicode.jsonl");
