@@ -1067,14 +1067,42 @@ fn write_batch<'a>(
                     consumed,
                     rows,
                 } => {
-                    insert_rows(&rows)?;
-                    let existing: i64 = transaction
+                    // Parsing runs outside this transaction. Never append to a
+                    // checkpoint another search has already advanced or removed.
+                    let current = transaction
                         .query_row(
-                            "SELECT message_count FROM files WHERE path = ?",
-                            [&previous.path],
-                            |row| row.get(0),
+                            "SELECT size, mtime_ms, indexed_bytes, message_count FROM files
+                             WHERE path=? AND store=? AND source=?",
+                            params![previous.path, store.path, previous.source],
+                            |row| {
+                                Ok((
+                                    row.get::<_, i64>(0)?,
+                                    row.get::<_, f64>(1)?,
+                                    row.get::<_, i64>(2)?,
+                                    row.get::<_, i64>(3)?,
+                                ))
+                            },
                         )
+                        .optional()
                         .map_err(sql_error)?;
+                    let existing = match current {
+                        Some((s, m, offset, _))
+                            if s == size as i64
+                                && m == mtime
+                                && offset == previous.indexed_bytes + consumed as i64 =>
+                        {
+                            continue;
+                        }
+                        Some((s, m, offset, count))
+                            if s == previous.size
+                                && m == previous.mtime_ms
+                                && offset == previous.indexed_bytes =>
+                        {
+                            count
+                        }
+                        _ => return Err(format!("{} changed during index refresh", job.path)),
+                    };
+                    insert_rows(&rows)?;
                     upsert
                         .execute(params![
                             previous.path,
@@ -2183,6 +2211,52 @@ mod tests {
         assert_eq!(counts("alpha beta", &stores, &index), [1]);
         assert!(counts("alpha  beta", &stores, &index).is_empty());
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn overlapping_refreshes_publish_an_append_once() {
+        let root = temp_root("overlap");
+        let stores = [store(TranscriptSource::Claude, StoreKind::Jsonl, &root)];
+        let path = format!("{root}/test.jsonl");
+        let index = format!("{root}/index.sqlite");
+        let first = format!("{}\n", claude_line("user", "first marker"));
+        std::fs::write(&path, &first).unwrap();
+        refresh(&stores, &index);
+        let db = open_index(&index).unwrap();
+        let previous = FileRow {
+            path: path.clone(),
+            source: "claude".into(),
+            size: first.len() as i64,
+            mtime_ms: mtime_ms(&std::fs::metadata(&path).unwrap()),
+            indexed_bytes: first.len() as i64,
+            head_bytes: first.len() as i64,
+            head: bun_hash(first.as_bytes()),
+            project: "/work/dejavu".into(),
+        };
+        std::fs::write(&path, first + &claude_line("assistant", "second marker")).unwrap();
+        let stat = std::fs::metadata(&path).unwrap();
+        let job = Job {
+            path: path.clone(),
+            size: stat.len(),
+            mtime: mtime_ms(&stat),
+            previous: Some(previous),
+        };
+        let epoch = scrub_epoch(&db).unwrap();
+        let parsed = parse_file(
+            &path,
+            stores[0].source,
+            job.size,
+            job.mtime,
+            job.previous.as_ref(),
+        )
+        .unwrap();
+        // A competing search commits the same tail between parse and publication.
+        refresh(&stores, &index);
+        write_batch(&db, &stores[0], epoch, std::iter::once((&job, parsed))).unwrap();
+        assert_eq!(counts("second marker", &stores, &index), [1]);
+        assert_eq!(totals(&db).unwrap(), (1, 2));
+        drop(db);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
