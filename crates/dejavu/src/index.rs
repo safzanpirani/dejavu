@@ -1855,8 +1855,8 @@ pub fn search_transcript_index_matches(
     Ok(found)
 }
 
-/// `transcriptIndexStatus(path)`: counts of an existing index, or `exists: false`.
-pub fn transcript_index_status(path: &str) -> TranscriptIndexStatus {
+/// Only a missing file means the index has not been built. Preserve stat and SQLite errors.
+pub fn transcript_index_status(path: &str) -> Result<TranscriptIndexStatus, String> {
     let missing = || TranscriptIndexStatus {
         path: path.to_string(),
         exists: false,
@@ -1865,8 +1865,10 @@ pub fn transcript_index_status(path: &str) -> TranscriptIndexStatus {
         messages: 0,
         bytes: 0,
     };
-    let Ok(metadata) = std::fs::metadata(path) else {
-        return missing();
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(missing()),
+        Err(error) => return Err(fs_error(&error, "stat", path)),
     };
     let status = || -> Result<TranscriptIndexStatus, String> {
         let database = open_index_readonly(path)?;
@@ -1885,7 +1887,7 @@ pub fn transcript_index_status(path: &str) -> TranscriptIndexStatus {
             bytes: metadata.len(),
         })
     };
-    status().unwrap_or_else(|_| missing())
+    status().map_err(|error| format!("cannot read index {path}: {error}"))
 }
 
 #[cfg(test)]
@@ -2188,7 +2190,7 @@ mod tests {
             (deleted.files, deleted.messages, deleted.removed),
             (0, 0, 1)
         );
-        let status = transcript_index_status(&index);
+        let status = transcript_index_status(&index).unwrap();
         assert!(status.exists);
         assert_eq!((status.files, status.messages), (0, 0));
         std::fs::remove_dir_all(&root).unwrap();
@@ -2756,9 +2758,9 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(transcript_index_status(&index).schema_version, 1);
+        assert_eq!(transcript_index_status(&index).unwrap().schema_version, 1);
         refresh(&[], &index);
-        let status = transcript_index_status(&index);
+        let status = transcript_index_status(&index).unwrap();
         assert!(status.exists);
         assert_eq!(
             (status.schema_version, status.files, status.messages),

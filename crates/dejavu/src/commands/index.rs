@@ -17,7 +17,7 @@ pub fn run(mut args: Args, common: Common) -> Outcome {
     let path = default_index_path();
     match verb.as_str() {
         "status" => {
-            let result = transcript_index_status(&path);
+            let result = transcript_index_status(&path)?;
             if common.json {
                 println!("{}", js::pretty(&result));
             } else if result.exists {

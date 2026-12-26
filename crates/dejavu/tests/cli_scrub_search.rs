@@ -163,6 +163,28 @@ fn scrub_reindexes_opencode_even_with_unchanged_cursors() {
 }
 
 #[test]
+fn index_status_distinguishes_a_corrupt_database_from_no_index() {
+    let store = Store::new("broken-index");
+    let path = store.0.join("index.db");
+    assert_eq!(store.run(&["index", "status"])["exists"], false);
+    fs::write(&path, b"damaged database contents").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_dejavu"))
+        .env("HOME", &store.0)
+        .env("DEJAVU_INDEX_PATH", &path)
+        .env("DEJAVU_NO_UPDATE_CHECK", "1")
+        .args(["index", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a database"));
+    assert_eq!(fs::read(path).unwrap(), b"damaged database contents");
+}
+
+#[test]
 fn unreadable_transcript_store_is_not_reported_as_searched() {
     let store = Store::new("bad-hermes");
     let dir = store.0.join(".hermes");
