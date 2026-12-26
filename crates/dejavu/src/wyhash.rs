@@ -1,6 +1,5 @@
-//! `Bun.hash(bytes)`: Zig's `std.hash.Wyhash` with seed 0. The transcript
-//! index stores it (as a decimal string) for the first 4 KiB of each JSONL file,
-//! so the Rust and Bun binaries must agree on it to share one index.
+//! Zig's `std.hash.Wyhash`. The transcript index chains it over fixed-size blocks.
+//! A single block uses seed zero, as in `Bun.hash(bytes)`.
 
 const SECRET: [u64; 4] = [
     0xa076_1d64_78bd_642f,

@@ -21,7 +21,7 @@ use crate::types::{
     StoreDiagnostic, StoreKind, StoreSearchMatch, TranscriptSnippet, TranscriptSource,
     TranscriptStore,
 };
-use crate::wyhash::bun_hash;
+use crate::wyhash::{bun_hash, wyhash};
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, params_from_iter};
 use serde::Serialize;
@@ -34,8 +34,8 @@ use std::time::Instant;
 /// compaction summaries are indexed; 7: rows carry `time_ms` for same-day order;
 /// 8: Claude `api-request-blob` rows are not messages).
 pub const SCHEMA_VERSION: i64 = 11;
-/// Bytes hashed at the start of each JSONL file to detect in-place rewrites versus appends.
-const HEAD_BYTES: u64 = 4096;
+/// Verify indexed bytes on growth without retaining the old transcript in memory.
+const HASH_BLOCK: usize = 256 * 1024;
 /// Changed files are parsed in parallel in batches of at most this many files
 /// or bytes, and each batch is written in one transaction.
 const BATCH_FILES: usize = 64;
@@ -687,6 +687,7 @@ enum Parsed {
         size: u64,
         mtime: f64,
         consumed: u64,
+        head: String,
         rows: Vec<Row>,
     },
 }
@@ -729,17 +730,11 @@ fn visible_rows(
         .collect()
 }
 
-fn read_range(path: &str, start: u64, limit: Option<u64>) -> Result<Vec<u8>, String> {
-    let mut file = std::fs::File::open(path).map_err(|error| fs_error(&error, "open", path))?;
-    file.seek(SeekFrom::Start(start))
-        .map_err(|error| fs_error(&error, "read", path))?;
-    let mut bytes = Vec::new();
-    match limit {
-        Some(limit) => file.take(limit).read_to_end(&mut bytes),
-        None => file.read_to_end(&mut bytes),
+fn fingerprint(seed: u64, bytes: &[u8]) -> String {
+    if seed == 0 && bytes.len() <= HASH_BLOCK {
+        return bun_hash(bytes);
     }
-    .map_err(|error| fs_error(&error, "read", path))?;
-    Ok(bytes)
+    bytes.chunks(HASH_BLOCK).fold(seed, wyhash).to_string()
 }
 
 fn parse_file(
@@ -765,38 +760,53 @@ fn parse_file(
             rows,
         });
     }
+    let mut file = std::fs::File::open(path).map_err(|e| fs_error(&e, "open", path))?;
+    let read_error = |e| fs_error(&e, "read", path);
+    let mut bytes = Vec::new();
     if let Some(previous) = previous
         && size as i64 > previous.size
         && previous.indexed_bytes > 0 // offset zero still needs BOM decoding and project discovery
-        && previous.indexed_bytes <= size as i64
+        && previous.head_bytes == previous.indexed_bytes
     {
-        let head = if previous.head_bytes > 0 {
-            bun_hash(&read_range(path, 0, Some(previous.head_bytes as u64))?)
-        } else {
-            String::new()
-        };
-        if head == previous.head {
-            let start = previous.indexed_bytes as u64;
-            let mut tail = read_range(path, start, Some(size - start))?;
-            let consumed = truncate_incomplete_record(&mut tail);
-            let rows = visible_rows(&decode_tail(tail), source, &previous.project, &file_date);
+        // A fork or compaction can preserve the entire session header and
+        // rewrite a later message. Only a verified prefix is append-only.
+        let start = previous.indexed_bytes as u64;
+        let mut seed = 0;
+        let mut remaining = start;
+        while remaining > HASH_BLOCK as u64 {
+            bytes.resize(HASH_BLOCK, 0);
+            file.read_exact(&mut bytes).map_err(read_error)?;
+            seed = wyhash(seed, &bytes);
+            remaining -= HASH_BLOCK as u64;
+        }
+        bytes.resize(remaining as usize, 0);
+        file.read_exact(&mut bytes).map_err(read_error)?;
+        if fingerprint(seed, &bytes) == previous.head {
+            // Keep the last block to extend the fingerprint at fixed boundaries.
+            file.take(size - start)
+                .read_to_end(&mut bytes)
+                .map_err(read_error)?;
+            let consumed = truncate_incomplete_record(&mut bytes, remaining as usize) - remaining;
+            let tail = String::from_utf8_lossy(&bytes[remaining as usize..]);
+            let rows = visible_rows(&tail, source, &previous.project, &file_date);
             return Ok(Parsed::Append {
                 previous: previous.clone(),
                 size,
                 mtime,
                 consumed,
+                head: fingerprint(seed, &bytes),
                 rows,
             });
         }
+        file.seek(SeekFrom::Start(0)).map_err(read_error)?;
+        bytes.clear();
     }
-    let mut bytes = read_range(path, 0, Some(size))?;
-    let head_bytes = HEAD_BYTES.min(size);
-    let head = if head_bytes > 0 {
-        bun_hash(&bytes[..(head_bytes as usize).min(bytes.len())])
-    } else {
-        String::new()
-    };
-    let consumed = truncate_incomplete_record(&mut bytes);
+    file.take(size)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
+    let consumed = truncate_incomplete_record(&mut bytes, 0);
+    let head_bytes = consumed;
+    let head = fingerprint(0, &bytes);
     let text = decode(bytes);
     let project = project_from_transcript_text(path, source, &text);
     let rows = visible_rows(&text, source, &project, &file_date);
@@ -813,9 +823,12 @@ fn parse_file(
 
 /// Last raw byte offset safe to checkpoint. A complete JSON value at EOF is
 /// a record too; a writer may finish its newline in a later append.
-fn truncate_incomplete_record(bytes: &mut Vec<u8>) -> u64 {
+fn truncate_incomplete_record(bytes: &mut Vec<u8>, from: usize) -> u64 {
     if !bytes.ends_with(b"\n") {
-        let start = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+        let start = bytes[from..]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(from, |i| from + i + 1);
         let last = &bytes[start..];
         if serde_json::from_slice::<serde::de::IgnoredAny>(
             last.strip_prefix(b"\xef\xbb\xbf").unwrap_or(last),
@@ -826,14 +839,6 @@ fn truncate_incomplete_record(bytes: &mut Vec<u8>) -> u64 {
         }
     }
     bytes.len() as u64
-}
-
-/// A file slice's `.text()`: lossy UTF-8 (a slice that starts mid-file keeps a BOM-like prefix only at offset 0).
-fn decode_tail(bytes: Vec<u8>) -> String {
-    match String::from_utf8(bytes) {
-        Ok(text) => text,
-        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
-    }
 }
 
 struct Job {
@@ -1065,6 +1070,7 @@ fn write_batch<'a>(
                     size,
                     mtime,
                     consumed,
+                    head,
                     rows,
                 } => {
                     // Parsing runs outside this transaction. Never append to a
@@ -1103,6 +1109,7 @@ fn write_batch<'a>(
                         _ => return Err(format!("{} changed during index refresh", job.path)),
                     };
                     insert_rows(&rows)?;
+                    let indexed_bytes = previous.indexed_bytes + consumed as i64;
                     upsert
                         .execute(params![
                             previous.path,
@@ -1111,9 +1118,9 @@ fn write_batch<'a>(
                             size as i64,
                             js_number(mtime),
                             existing + rows.len() as i64,
-                            previous.indexed_bytes + consumed as i64,
-                            previous.head_bytes,
-                            previous.head,
+                            indexed_bytes,
+                            indexed_bytes,
+                            head,
                             previous.project
                         ])
                         .map_err(sql_error)?;
@@ -2230,7 +2237,7 @@ mod tests {
             mtime_ms: mtime_ms(&std::fs::metadata(&path).unwrap()),
             indexed_bytes: first.len() as i64,
             head_bytes: first.len() as i64,
-            head: bun_hash(first.as_bytes()),
+            head: fingerprint(0, first.as_bytes()),
             project: "/work/dejavu".into(),
         };
         std::fs::write(&path, first + &claude_line("assistant", "second marker")).unwrap();
@@ -2389,6 +2396,28 @@ mod tests {
             assert_eq!(refresh(&stores, &index).messages, 1);
             assert_eq!(counts("bommarker", &stores, &index), [1]);
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn longer_rewrite_after_a_shared_prefix_replaces_stale_rows() {
+        let root = temp_root("growing-rewrite");
+        let stores = [store(TranscriptSource::Claude, StoreKind::Jsonl, &root)];
+        let index = format!("{root}/index.sqlite");
+        let path = format!("{root}/session.jsonl");
+        let head = claude_line("user", &"x".repeat(100_000));
+        let write = |message: &str| {
+            std::fs::write(
+                &path,
+                format!("{head}\n{}\n", claude_line("assistant", message)),
+            )
+            .unwrap();
+            refresh(&stores, &index);
+        };
+        write("obsolete marker");
+        write("replacement marker after compaction");
+        assert_eq!(counts("replacement marker", &stores, &index), [1]);
+        assert!(counts("obsolete marker", &stores, &index).is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 
