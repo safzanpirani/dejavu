@@ -2407,7 +2407,7 @@ mod tests {
         let stores = [store(TranscriptSource::Claude, StoreKind::Jsonl, &root)];
         let index = format!("{root}/index.sqlite");
         let path = format!("{root}/session.jsonl");
-        let head = claude_line("user", &"x".repeat(100_000));
+        let head = claude_line("user", &"x".repeat(HASH_BLOCK + 1000));
         let write = |message: &str| {
             std::fs::write(
                 &path,
@@ -2420,6 +2420,17 @@ mod tests {
         write("replacement marker after compaction");
         assert_eq!(counts("replacement marker", &stores, &index), [1]);
         assert!(counts("obsolete marker", &stores, &index).is_empty());
+        // A v11 row from the previous binary only fingerprints the first 4 KiB.
+        open_index(&index)
+            .unwrap()
+            .execute(
+                "UPDATE files SET head_bytes = 4096, head = ? WHERE path = ?",
+                params![bun_hash(&head.as_bytes()[..4096]), path],
+            )
+            .unwrap();
+        write("longer replacement after the legacy checkpoint");
+        assert_eq!(counts("legacy checkpoint", &stores, &index), [1]);
+        assert!(counts("replacement marker", &stores, &index).is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 

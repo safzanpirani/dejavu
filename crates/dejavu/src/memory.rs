@@ -626,9 +626,15 @@ fn fold(text: &str) -> String {
         .join(" ")
 }
 
-/// True when lowercase frontmatter text has `gated` as a whole word, quoted
-/// or not, followed by a colon: a `gated` key at any depth or in a flow mapping.
+/// A gate key in a flow mapping or at any depth, including a damaged
+/// declaration like `  gated private` that would otherwise pass as a continuation.
 fn has_gated_key(text: &str) -> bool {
+    if text
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some("gated"))
+    {
+        return true;
+    }
     text.match_indices("gated").any(|(at, word)| {
         let boundary = text[..at]
             .chars()

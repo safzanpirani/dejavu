@@ -3583,6 +3583,7 @@ mod tests {
             "'gated' : TRIGGER\n",
             "meta: {gated: no}\n",
             "meta: {\"gated\": \"x\"}\n",
+            "  gated private\n",
             "notes: >\n  please do not\n  read unless asked\n",
         ] {
             assert_eq!(reason(gated), Some("gated"), "{gated}");
