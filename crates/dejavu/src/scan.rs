@@ -109,10 +109,10 @@ pub fn scan_lines(
     let mut keep_going = true;
     loop {
         let start = buffer.len();
-        buffer.resize(start + CHUNK, 0);
-        let read = read_full(&mut *file, &mut buffer[start..])?;
-        buffer.truncate(start + read);
-        let eof = read == 0;
+        // A short bounded read already saw EOF. Let Read fill spare capacity
+        // directly rather than clearing a MiB per file and again just to see EOF.
+        let read = file.by_ref().take(CHUNK as u64).read_to_end(&mut buffer)?;
+        let eof = read < CHUNK;
         if skip_binary && memchr(0, &buffer[start..]).is_some() {
             return Ok(());
         }
@@ -142,19 +142,6 @@ pub fn scan_lines(
         }
         buffer.drain(..complete);
     }
-}
-
-fn read_full(file: &mut dyn Read, buffer: &mut [u8]) -> std::io::Result<usize> {
-    let mut filled = 0;
-    while filled < buffer.len() {
-        match file.read(&mut buffer[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(filled)
 }
 
 /// `rg -i -c -F query path`: the number of lines that contain the literal.
@@ -491,6 +478,23 @@ mod tests {
             1
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn final_unterminated_tool_line_survives_short_and_exact_reads() {
+        let dir = temp_dir("tail");
+        let path = format!("{dir}/tail.jsonl");
+        for size in [64, CHUNK - 1, CHUNK, CHUNK + 1] {
+            let mut bytes = b"match\n".to_vec();
+            bytes.resize(size - 5, b'x');
+            bytes.extend_from_slice(b"MATCH");
+            std::fs::write(&path, bytes).unwrap();
+            let hits = search_matching_lines("match", &path, 2).unwrap();
+            assert_eq!(hits[0], "match");
+            assert_eq!(hits[1].len(), size - 6);
+            assert!(hits[1].ends_with("MATCH"));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
